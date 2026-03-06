@@ -96,6 +96,7 @@ public:
         return p;
     }
     size_t GetMaxThumbnailSize() { return m_szMaxThumbSize; }
+    size_t GetApp11Size() { return m_szApp11; }
     // CalculateAPPSize() is valid after Write() is successful.
     size_t CalculateAPPSize(size_t thumblen = JPEG_MAX_SEGMENT_SIZE) {
         size_t appsize = 0;

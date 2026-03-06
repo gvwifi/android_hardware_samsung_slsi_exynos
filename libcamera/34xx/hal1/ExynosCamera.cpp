@@ -373,7 +373,7 @@ status_t  ExynosCamera::m_setConfigInform() {
 
 void ExynosCamera::m_createThreads(void)
 {
-    m_mainThread = new mainCameraThread(this, &ExynosCamera::m_mainThreadFunc, "ExynosCameraThread", PRIORITY_URGENT_DISPLAY);
+    m_mainThread = new mainCameraThread(this, &ExynosCamera::m_mainThreadFunc, "ExynosThread", PRIORITY_URGENT_DISPLAY);
     CLOGD("DEBUG(%s):mainThread created", __FUNCTION__);
 
     m_previewThread = new mainCameraThread(this, &ExynosCamera::m_previewThreadFunc, "previewThread", PRIORITY_DISPLAY);
@@ -1135,7 +1135,7 @@ status_t ExynosCamera::autoFocus()
     if (m_autoFocusRunning == false) {
         m_autoFocusType = AUTO_FOCUS_SERVICE;
         m_autoFocusThread->requestExitAndWait();
-        m_autoFocusThread->run(PRIORITY_DEFAULT);
+        m_autoFocusThread->run("ExynosThread", PRIORITY_DEFAULT);
     } else {
         CLOGW("WRN(%s[%d]): auto focus is inprogressing", __FUNCTION__, __LINE__);
     }
@@ -1315,7 +1315,7 @@ bool ExynosCamera::startFaceDetection(void)
     m_flagStartFaceDetection = true;
 
     if (m_facedetectThread->isRunning() == false)
-        m_facedetectThread->run();
+        m_facedetectThread->run("ExynosThread");
 
     return true;
 }
@@ -1903,7 +1903,7 @@ status_t ExynosCamera::m_startPictureInternal(void)
      * Make remained frameFactory here.
      * in case of reprocessing capture, make here.
      */
-    m_framefactoryThread->run();
+    m_framefactoryThread->run("ExynosThread");
 
     return NO_ERROR;
 }
@@ -2658,7 +2658,7 @@ status_t ExynosCamera::m_doZoomPrviewWithCSC(int32_t pipeId, int32_t gscPipe, Ex
     /* getMetadata to get buffer size */
     meta = (struct camera2_stream*)srcBuf.addr[srcBuf.planeCount-1];
     if (meta == NULL) {
-        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(0x%x)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
+        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(%p)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
         return INVALID_OPERATION;
     }
 
@@ -3565,7 +3565,7 @@ bool ExynosCamera::m_vraThreadFunc(void)
     /* Get size from metadata */
     streamMeta = (struct camera2_stream*)srcBuf.addr[srcBuf.planeCount-1];
     if (streamMeta == NULL) {
-        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(0x%x)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
+        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(%p)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
         goto func_exit;
     }
 

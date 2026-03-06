@@ -17,18 +17,17 @@ include $(CLEAR_VARS)
 
 LOCAL_CFLAGS += -DLOG_TAG=\"exynos-libhwjpeg\"
 
-LOCAL_SHARED_LIBRARIES := liblog libutils libcutils libcsc libion
+LOCAL_SHARED_LIBRARIES := liblog libutils libcutils libcsc libion libui
 
 LOCAL_C_INCLUDES := $(TOP)/hardware/samsung_slsi/exynos/include \
                     $(TOP)/system/core/libion/include
 
 LOCAL_SRC_FILES := hwjpeg-base.cpp hwjpeg-v4l2.cpp libhwjpeg-exynos.cpp
-ifeq ($(TARGET_USES_UNIVERSAL_LIBHWJPEG), true)
 LOCAL_SRC_FILES += ExynosJpegEncoder.cpp libcsc.cpp AppMarkerWriter.cpp ExynosJpegEncoderForCamera.cpp
-endif
 
 LOCAL_MODULE_TAGS := optional
 LOCAL_MODULE := libhwjpeg
+LOCAL_VENDOR_MODULE := true
 
 include $(TOP)/hardware/samsung_slsi/exynos/BoardConfigCFlags.mk
 include $(BUILD_SHARED_LIBRARY)

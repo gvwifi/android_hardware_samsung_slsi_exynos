@@ -21,7 +21,23 @@
 #include <exynos-hwjpeg.h>
 #include "hwjpeg-internal.h"
 
-CHWJpegV4L2Compressor::CHWJpegV4L2Compressor(): CHWJpegCompressor("/dev/video12")
+#ifndef V4L2_PIX_FMT_JPEG_444
+#define V4L2_PIX_FMT_JPEG_444  v4l2_fourcc('J', 'P', 'G', '4')
+#endif
+#ifndef V4L2_PIX_FMT_JPEG_422
+#define V4L2_PIX_FMT_JPEG_422  v4l2_fourcc('J', 'P', 'G', '2')
+#endif
+#ifndef V4L2_PIX_FMT_JPEG_420
+#define V4L2_PIX_FMT_JPEG_420  v4l2_fourcc('J', 'P', 'G', '0')
+#endif
+#ifndef V4L2_PIX_FMT_JPEG_GRAY
+#define V4L2_PIX_FMT_JPEG_GRAY v4l2_fourcc('J', 'P', 'G', 'G')
+#endif
+#ifndef V4L2_PIX_FMT_JPEG_411
+#define V4L2_PIX_FMT_JPEG_411  v4l2_fourcc('J', 'P', 'G', '1')
+#endif
+
+CHWJpegV4L2Compressor::CHWJpegV4L2Compressor(): CHWJpegCompressor("/dev/video14")
 {
     memset(&m_v4l2Format, 0, sizeof(m_v4l2Format));
     memset(&m_v4l2SrcBuffer, 0, sizeof(m_v4l2SrcBuffer));
@@ -39,6 +55,7 @@ CHWJpegV4L2Compressor::CHWJpegV4L2Compressor(): CHWJpegCompressor("/dev/video12"
     m_v4l2Format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_RGB24;
     m_v4l2Format.fmt.pix_mp.width = TO_IMAGE_SIZE(16, 0);
     m_v4l2Format.fmt.pix_mp.height = TO_IMAGE_SIZE(16, 0);
+    m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_422;
     m_v4l2SrcBuffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     m_v4l2DstBuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
@@ -49,18 +66,50 @@ CHWJpegV4L2Compressor::CHWJpegV4L2Compressor(): CHWJpegCompressor("/dev/video12"
 
     m_bEnableHWFC = false;
 
-    v4l2_capability cap;
-    memset(&cap, 0, sizeof(cap));
-    if (ioctl(GetDeviceFD(), VIDIOC_QUERYCAP, &cap) < 0) {
-        ALOGERR("Failed to query capability of /dev/video12");
-    } else if (!!(cap.capabilities & V4L2_CAP_DEVICE_CAPS)) {
-        SetDeviceCapabilities(cap.device_caps);
+    const char *selectedNode = NULL;
+    const char *candidateNodes[] = {
+        "/dev/video12",
+        "/dev/video14",
+        "/dev/video13",
+    };
+
+    for (unsigned int i = 0; i < ARRSIZE(candidateNodes); i++) {
+        v4l2_capability cap;
+        memset(&cap, 0, sizeof(cap));
+
+        if (Reopen(candidateNodes[i]) == false)
+            continue;
+
+        if (ioctl(GetDeviceFD(), VIDIOC_QUERYCAP, &cap) < 0) {
+            ALOGW("Failed to query capability of %s", candidateNodes[i]);
+            continue;
+        }
+
+        const unsigned int caps = (!!(cap.capabilities & V4L2_CAP_DEVICE_CAPS))
+                                    ? cap.device_caps : cap.capabilities;
+        const bool supportsMplaneCodec =
+                ((caps & V4L2_CAP_VIDEO_OUTPUT_MPLANE) != 0) &&
+                ((caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE) != 0);
+
+        if (supportsMplaneCodec == false)
+            continue;
+
+        SetDeviceCapabilities(caps);
+        selectedNode = candidateNodes[i];
+        ALOGD("Selected HWJPEG node %s (caps %#x)", selectedNode, caps);
+        break;
+    }
+
+    if (selectedNode == NULL) {
+        ALOGW("No preferred HWJPEG node matched required capabilities; using current fd %d",
+              GetDeviceFD());
     }
 
     // Initialy declare that s_fmt is required.
     SetFlag(HWJPEG_FLAG_PIX_FMT);
 
-    ALOGD("CHWJpegV4L2Compressor Created: %p, FD %d", this, GetDeviceFD());
+    ALOGD("CHWJpegV4L2Compressor Created: %p, FD %d, node %s", this, GetDeviceFD(),
+          (selectedNode != NULL) ? selectedNode : "unknown");
 }
 
 CHWJpegV4L2Compressor::~CHWJpegV4L2Compressor()
@@ -75,11 +124,26 @@ bool CHWJpegV4L2Compressor::SetChromaSampFactor(
 {
     __s32 value;
     switch ((horizontal << 4) | vertical) {
-        case 0x00: value = V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY; break;
-        case 0x11: value = V4L2_JPEG_CHROMA_SUBSAMPLING_444; break;
-        case 0x21: value = V4L2_JPEG_CHROMA_SUBSAMPLING_422; break;
-        case 0x22: value = V4L2_JPEG_CHROMA_SUBSAMPLING_420; break;
-        case 0x41: value = V4L2_JPEG_CHROMA_SUBSAMPLING_411; break;
+        case 0x00:
+            value = V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY;
+            m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_GRAY;
+            break;
+        case 0x11:
+            value = V4L2_JPEG_CHROMA_SUBSAMPLING_444;
+            m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_444;
+            break;
+        case 0x21:
+            value = V4L2_JPEG_CHROMA_SUBSAMPLING_422;
+            m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_422;
+            break;
+        case 0x22:
+            value = V4L2_JPEG_CHROMA_SUBSAMPLING_420;
+            m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_420;
+            break;
+        case 0x41:
+            value = V4L2_JPEG_CHROMA_SUBSAMPLING_411;
+            m_v4l2JpegFormat = V4L2_PIX_FMT_JPEG_411;
+            break;
         case 0x12:
         default:
            ALOGE("Unsupported chroma subsampling %ux%u", horizontal, vertical);
@@ -136,9 +200,19 @@ bool CHWJpegV4L2Compressor::SetQuality(const unsigned char qtable[])
 
     ctrl.id = V4L2_CID_JPEG_QTABLES2;
     ctrl.size = 128; /* two quantization tables */
-    ctrl.p_u8 = const_cast<unsigned char *>(qtable);
+    ctrl.string = reinterpret_cast<char *>(const_cast<unsigned char *>(qtable));
 
     if (ioctl(GetDeviceFD(), VIDIOC_S_EXT_CTRLS, &ctrls) < 0) {
+        int err = errno;
+        /*
+         * Old Exynos JPEG drivers can reject this optional qtable control.
+         * Keep the default HW quality table instead of aborting the encode path.
+         */
+        if (err == ENOTTY || err == EINVAL || err == EOPNOTSUPP) {
+            ALOGW("Ignoring unsupported JPEG qtable control (%s)", strerror(err));
+            return true;
+        }
+
         ALOGERR("Failed to configure %u controls", ctrls.count);
         return false;
     }
@@ -150,18 +224,51 @@ bool CHWJpegV4L2Compressor::SetImageFormat(unsigned int v4l2_fmt,
                                            unsigned int width, unsigned int height,
                                            unsigned int width2, unsigned int height2)
 {
+    const unsigned int requestedWidth = TO_IMAGE_SIZE(width, width2);
+    const unsigned int requestedHeight = TO_IMAGE_SIZE(height, height2);
+
     if ((m_v4l2Format.fmt.pix_mp.pixelformat == v4l2_fmt) &&
-        (m_v4l2Format.fmt.pix_mp.width == TO_IMAGE_SIZE(width, width2)) &&
-        (m_v4l2Format.fmt.pix_mp.height == TO_IMAGE_SIZE(height, height2)))
+        (m_v4l2Format.fmt.pix_mp.width == requestedWidth) &&
+        (m_v4l2Format.fmt.pix_mp.height == requestedHeight))
         return true;
 
-    m_v4l2Format.fmt.pix_mp.pixelformat = v4l2_fmt;
-    m_v4l2Format.fmt.pix_mp.width = TO_IMAGE_SIZE(width, width2);
-    m_v4l2Format.fmt.pix_mp.height = TO_IMAGE_SIZE(height, height2);
+    const unsigned int inputFmtCandidates[] = {
+        v4l2_fmt,
+        V4L2_PIX_FMT_YUYV,
+        V4L2_PIX_FMT_UYVY,
+        V4L2_PIX_FMT_NV21,
+        V4L2_PIX_FMT_NV12,
+        V4L2_PIX_FMT_YUV420,
+        V4L2_PIX_FMT_YVU420,
+    };
 
-    SetFlag(HWJPEG_FLAG_PIX_FMT);
+    for (unsigned int i = 0; i < ARRSIZE(inputFmtCandidates); i++) {
+        const unsigned int candidate = inputFmtCandidates[i];
+        bool duplicated = false;
 
-    return TryFormat();
+        for (unsigned int j = 0; j < i; j++) {
+            if (inputFmtCandidates[j] == candidate) {
+                duplicated = true;
+                break;
+            }
+        }
+
+        if (duplicated == true)
+            continue;
+
+        m_v4l2Format.fmt.pix_mp.pixelformat = candidate;
+        m_v4l2Format.fmt.pix_mp.width = requestedWidth;
+        m_v4l2Format.fmt.pix_mp.height = requestedHeight;
+        SetFlag(HWJPEG_FLAG_PIX_FMT);
+
+        if (TryFormat() == true)
+            return true;
+
+        ALOGW("TRY_FMT failed for input fourcc %#x (%ux%u/%ux%u)",
+              candidate, width, height, width2, height2);
+    }
+
+    return false;
 }
 
 bool CHWJpegV4L2Compressor::GetImageBufferSizes(size_t buf_sizes[], unsigned int *num_buffers)
@@ -425,11 +532,43 @@ bool CHWJpegV4L2Compressor::SetFormat()
     memset(&v4l2JpegFormat, 0, sizeof(v4l2JpegFormat));
 
     v4l2JpegFormat.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    v4l2JpegFormat.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_JPEG;
     v4l2JpegFormat.fmt.pix_mp.width = m_v4l2Format.fmt.pix_mp.width;
     v4l2JpegFormat.fmt.pix_mp.height = m_v4l2Format.fmt.pix_mp.height;
+    const __u32 jpegFmtCandidates[] = {
+        m_v4l2JpegFormat,
+        V4L2_PIX_FMT_JPEG_422,
+        V4L2_PIX_FMT_JPEG_420,
+        V4L2_PIX_FMT_JPEG_444,
+        V4L2_PIX_FMT_JPEG_GRAY,
+        V4L2_PIX_FMT_JPEG,
+    };
 
-    if (ioctl(GetDeviceFD(), VIDIOC_S_FMT, &v4l2JpegFormat) < 0) {
+    bool captureFmtConfigured = false;
+    for (unsigned int i = 0; i < ARRSIZE(jpegFmtCandidates); i++) {
+        const __u32 candidate = jpegFmtCandidates[i];
+        bool duplicated = false;
+
+        for (unsigned int j = 0; j < i; j++) {
+            if (jpegFmtCandidates[j] == candidate) {
+                duplicated = true;
+                break;
+            }
+        }
+
+        if (duplicated == true)
+            continue;
+
+        v4l2JpegFormat.fmt.pix_mp.pixelformat = candidate;
+        if (ioctl(GetDeviceFD(), VIDIOC_S_FMT, &v4l2JpegFormat) == 0) {
+            m_v4l2JpegFormat = candidate;
+            captureFmtConfigured = true;
+            break;
+        }
+
+        ALOGW("Failed to S_FMT for JPEG capture with fourcc %#x", candidate);
+    }
+
+    if (captureFmtConfigured == false) {
         ALOGERR("Failed to S_FMT for JPEG stream to capture");
         return false;
     }
@@ -473,8 +612,35 @@ bool CHWJpegV4L2Compressor::UpdateControls()
     }
 
     if (ioctl(GetDeviceFD(), VIDIOC_S_EXT_CTRLS, &ctrls) < 0) {
-        ALOGERR("Failed to configure %u controls", ctrls.count);
-        return false;
+        int err = errno;
+        bool retryPerControl = (err == ENOTTY || err == EINVAL || err == EOPNOTSUPP);
+
+        if (retryPerControl == false) {
+            ALOGERR("Failed to configure %u controls", ctrls.count);
+            return false;
+        }
+
+        ALOGW("VIDIOC_S_EXT_CTRLS rejected (%s), retrying JPEG controls one by one",
+                strerror(err));
+
+        for (unsigned int i = 0; i < ctrls.count; i++) {
+            v4l2_control single;
+            memset(&single, 0, sizeof(single));
+            single.id = ctrl[i].id;
+            single.value = ctrl[i].value;
+
+            if (ioctl(GetDeviceFD(), VIDIOC_S_CTRL, &single) < 0) {
+                err = errno;
+                if (err == ENOTTY || err == EINVAL || err == EOPNOTSUPP) {
+                    ALOGW("Skipping unsupported JPEG control id %#x (%s)",
+                            single.id, strerror(err));
+                    continue;
+                }
+
+                ALOGERR("Failed to configure JPEG control id %#x", single.id);
+                return false;
+            }
+        }
     }
 
     return true;
@@ -729,7 +895,7 @@ void CHWJpegV4L2Compressor::Release()
 /********* D E C O M P R E S S I O N   S U P P O R T **************************/
 /******************************************************************************/
 
-CHWJpegV4L2Decompressor::CHWJpegV4L2Decompressor() : CHWJpegDecompressor("/dev/video12")
+CHWJpegV4L2Decompressor::CHWJpegV4L2Decompressor() : CHWJpegDecompressor("/dev/video13")
 {
     m_v4l2Format.type = 0; // inidication of uninitialized state
 
@@ -740,7 +906,7 @@ CHWJpegV4L2Decompressor::CHWJpegV4L2Decompressor() : CHWJpegDecompressor("/dev/v
         v4l2_capability cap;
         memset(&cap, 0, sizeof(cap));
         if (ioctl(GetDeviceFD(), VIDIOC_QUERYCAP, &cap) < 0) {
-            ALOGERR("Failed to query capability of /dev/video12");
+            ALOGERR("Failed to query capability of /dev/video13");
         } else if (!!(cap.capabilities & V4L2_CAP_DEVICE_CAPS)) {
             SetDeviceCapabilities(cap.device_caps);
         }

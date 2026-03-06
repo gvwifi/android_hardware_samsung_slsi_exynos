@@ -34,9 +34,9 @@
 
 /* #define LOG_NDEBUG 0 */
 #define LOG_TAG "ExynosVideoInterface"
-#include <utils/Log.h>
+#include <log/log.h>
 
-#define EXYNOS_MULIPCODEC_SHAREDLIB_NAME "/system/lib/libMulIPExynosVideoApi.so"
+#define EXYNOS_MULIPCODEC_SHAREDLIB_NAME "/system/vendor/lib/libMulIPExynosVideoApi.so"
 static  void *glibMulIPHandle = NULL;
 
 ExynosVideoErrorType Exynos_Video_GetInstInfo(

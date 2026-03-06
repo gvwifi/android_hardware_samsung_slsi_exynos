@@ -50,7 +50,7 @@
 #include <hardware/gralloc.h>
 #include <hardware/hardware.h>
 #include <hardware/hwcomposer.h>
-#include <hardware_legacy/uevent.h>
+
 #include <utils/String8.h>
 #include <utils/Vector.h>
 #include <utils/Timers.h>

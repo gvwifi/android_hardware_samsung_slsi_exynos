@@ -29,15 +29,29 @@
 CHWJpegBase::CHWJpegBase(const char *path)
          : m_iFD(-1), m_uiDeviceCaps(0), m_uiAuxFlags(0)
 {
-    m_iFD = open(path, O_RDWR);
-    if (m_iFD < 0)
-        ALOGERR("Failed to open '%s'", path);
+    Reopen(path);
 }
 
 CHWJpegBase::~CHWJpegBase()
 {
     if (m_iFD >= 0)
         close(m_iFD);
+}
+
+bool CHWJpegBase::Reopen(const char *path)
+{
+    if (m_iFD >= 0) {
+        close(m_iFD);
+        m_iFD = -1;
+    }
+
+    m_iFD = open(path, O_RDWR);
+    if (m_iFD < 0) {
+        ALOGERR("Failed to open '%s'", path);
+        return false;
+    }
+
+    return true;
 }
 
 void CHWJpegBase::SetAuxFlags(unsigned int auxflags)

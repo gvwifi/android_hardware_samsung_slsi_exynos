@@ -19,7 +19,7 @@
 
 #include <system/audio.h>
 
-#define RIL_CLIENT_LIBPATH "/system/lib/libsecril-client.so"
+#define RIL_CLIENT_LIBPATH "/system/vendor/lib/libsecril-client.so"
 
 
 typedef enum _SoundType {

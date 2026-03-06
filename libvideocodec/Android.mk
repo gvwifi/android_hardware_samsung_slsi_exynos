@@ -8,12 +8,11 @@ LOCAL_SRC_FILES := \
 	enc/ExynosVideoEncoder.c
 
 LOCAL_C_INCLUDES := \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(LOCAL_PATH)/include \
 	$(TOP)/hardware/samsung_slsi/exynos/include \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include \
 	$(TOP)/system/core/libion/include
-
-LOCAL_HEADER_LIBRARIES := generated_kernel_headers
 
 ifeq ($(BOARD_USE_KHRONOS_OMX_HEADER), true)
 LOCAL_C_INCLUDES += $(TOP)/hardware/samsung_slsi/openmax/include/khronos
@@ -73,11 +72,12 @@ ifeq ($(BOARD_USE_DEINTERLACING_SUPPORT), true)
 LOCAL_CFLAGS += -DUSE_DEINTERLACING_SUPPORT
 endif
 
-LOCAL_SHARED_LIBRARIES = libion
+LOCAL_SHARED_LIBRARIES = libion liblog libcutils
 
 LOCAL_MODULE := libExynosVideoApi
 LOCAL_MODULE_TAGS := optional
 LOCAL_PRELINK_MODULE := false
 LOCAL_ARM_MODE := arm
 
+LOCAL_VENDOR_MODULE := true
 include $(BUILD_STATIC_LIBRARY)

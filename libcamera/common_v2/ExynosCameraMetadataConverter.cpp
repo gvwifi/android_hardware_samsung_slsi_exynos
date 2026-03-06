@@ -1214,7 +1214,7 @@ status_t ExynosCamera3MetadataConverter::initShotData(struct camera2_shot_ext *s
     /* 2. dm */
 
     /* 3. utrl */
-#ifdef USE_FW_OPMODE
+#if defined(USE_FW_OPMODE) && defined(SUPPORT_HAL3_3_METADATA)
     shot->uctl.opMode = CAMERA_OP_MODE_HAL3_GED;
 #endif
 
@@ -1354,6 +1354,7 @@ status_t ExynosCamera3MetadataConverter::translateControlControlData(CameraMetad
             break;
         case AA_AEMODE_ON:
             dst->ctl.aa.aeMode = AA_AEMODE_CENTER;
+            [[fallthrough]];
         case AA_AEMODE_OFF:
         default:
             m_overrideFlashControl = false;
@@ -1587,6 +1588,7 @@ status_t ExynosCamera3MetadataConverter::translateControlControlData(CameraMetad
             isFlashStepChanged = true;
         }
         break;
+#ifdef SUPPORT_HAL3_3_METADATA
     case AA_AE_PRECAPTURE_TRIGGER_CANCEL:
         if (m_flashMgr->getNeedCaptureFlash() == true
             && m_flashMgr->getFlashStatus() != AA_FLASHMODE_OFF
@@ -1596,6 +1598,7 @@ status_t ExynosCamera3MetadataConverter::translateControlControlData(CameraMetad
             isFlashStepChanged = true;
         }
         break;
+#endif
     case AA_AE_PRECAPTURE_TRIGGER_IDLE:
     default:
         break;
@@ -1697,7 +1700,9 @@ status_t ExynosCamera3MetadataConverter::translateEdgeControlData(CameraMetadata
             break;
         case PROCESSING_MODE_FAST:
         case PROCESSING_MODE_OFF:
+#ifdef SUPPORT_HAL3_3_METADATA
         case PROCESSING_MODE_MINIMAL:
+#endif
         default:
             break;
         }
@@ -1956,7 +1961,9 @@ status_t ExynosCamera3MetadataConverter::translateNoiseControlData(CameraMetadat
             break;
         case PROCESSING_MODE_FAST:
         case PROCESSING_MODE_OFF:
+#ifdef SUPPORT_HAL3_3_METADATA
         case PROCESSING_MODE_MINIMAL:
+#endif
         default:
             break;
         }
@@ -3193,12 +3200,45 @@ status_t ExynosCamera3MetadataConverter::translateScalerMetaData(ExynosCameraReq
     requestInfo->getResultShot(&shot_ext);
     src = &shot_ext.shot;
 
+    /*
+     * SCALER_CROP_REGION centre-crop adjustment:
+     *
+     * When the BCROP (picture) is wider than the preview (e.g. 16:9 BCROP
+     * with 4:3 preview), the SCP now centre-crops the ISP output for the
+     * preview stream (see updateNodeGroupInfoFront).  Report the matching
+     * crop region so that CameraX's per-frame TransformationInfo
+     * (sensor-to-buffer transform) accurately reflects the centre-cropped
+     * preview for coordinate mapping (tap-to-focus, face detection, etc.).
+     *
+     * Note: this does NOT affect the ImageCapture crop rect, which is
+     * computed at bind time by CameraX's ViewPort mechanism based on the
+     * PreviewView's layout aspect ratio.
+     */
+    int32_t reportX = m_cropRegion.x;
+    int32_t reportY = m_cropRegion.y;
+    int32_t reportW = m_cropRegion.w;
+    int32_t reportH = m_cropRegion.h;
+
+    {
+        int hwPreviewW = 0, hwPreviewH = 0;
+        int pictureW = 0, pictureH = 0;
+        m_parameters->getHwPreviewSize(&hwPreviewW, &hwPreviewH);
+        m_parameters->getPictureSize(&pictureW, &pictureH);
+
+        /* Only adjust when picture is genuinely wider than preview */
+        if (pictureW > hwPreviewW && pictureH == hwPreviewH && reportW > hwPreviewW) {
+            int32_t cropX = (reportW - hwPreviewW) / 2;
+            reportX = reportX + cropX;
+            reportW = hwPreviewW;
+        }
+    }
+
     const int32_t cropRegion[4] =
     {
-        m_cropRegion.x,
-        m_cropRegion.y,
-        m_cropRegion.w,
-        m_cropRegion.h
+        reportX,
+        reportY,
+        reportW,
+        reportH
     };
     settings.update(ANDROID_SCALER_CROP_REGION, cropRegion, 4);
     ALOGV("DEBUG(%s):dm.scaler.cropRegion(%d,%d,%d,%d)", __FUNCTION__,
@@ -3715,6 +3755,8 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableStreamConfigurat
     int streamConfigSize = 0;
     bool isSupportHighResolution = false;
     bool isSupportPrivReprocessing = false;
+    int fallbackPreviewSizeList[1][SIZE_OF_RESOLUTION] = {{0, 0, 0}};
+    int fallbackPictureSizeList[1][SIZE_OF_RESOLUTION] = {{0, 0, 0}};
 
     if (sensorStaticInfo == NULL) {
         ALOGE("ERR(%s[%d]):Sensor static info is NULL", __FUNCTION__, __LINE__);
@@ -3742,6 +3784,49 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableStreamConfigurat
         jpegSizeListLength = sensorStaticInfo->frontPictureListMax;
     }
 
+    if (yuvSizeList == NULL || yuvSizeListLength <= 0
+            || jpegSizeList == NULL || jpegSizeListLength <= 0) {
+        if (cameraId == CAMERA_ID_BACK) {
+            if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+                yuvSizeList = sensorStaticInfo->frontPreviewList;
+                yuvSizeListLength = sensorStaticInfo->frontPreviewListMax;
+            }
+            if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+                jpegSizeList = sensorStaticInfo->frontPictureList;
+                jpegSizeListLength = sensorStaticInfo->frontPictureListMax;
+            }
+        } else {
+            if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+                yuvSizeList = sensorStaticInfo->rearPreviewList;
+                yuvSizeListLength = sensorStaticInfo->rearPreviewListMax;
+            }
+            if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+                jpegSizeList = sensorStaticInfo->rearPictureList;
+                jpegSizeListLength = sensorStaticInfo->rearPictureListMax;
+            }
+        }
+    }
+
+    if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+        fallbackPreviewSizeList[0][0] = sensorStaticInfo->maxPreviewW;
+        fallbackPreviewSizeList[0][1] = sensorStaticInfo->maxPreviewH;
+        yuvSizeList = fallbackPreviewSizeList;
+        yuvSizeListLength = 1;
+        ALOGW("WARN(%s[%d]):No preview size list for cameraId(%d), using maxPreview(%dx%d)",
+                __FUNCTION__, __LINE__, cameraId,
+                sensorStaticInfo->maxPreviewW, sensorStaticInfo->maxPreviewH);
+    }
+
+    if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+        fallbackPictureSizeList[0][0] = sensorStaticInfo->maxPictureW;
+        fallbackPictureSizeList[0][1] = sensorStaticInfo->maxPictureH;
+        jpegSizeList = fallbackPictureSizeList;
+        jpegSizeListLength = 1;
+        ALOGW("WARN(%s[%d]):No picture size list for cameraId(%d), using maxPicture(%dx%d)",
+                __FUNCTION__, __LINE__, cameraId,
+                sensorStaticInfo->maxPictureW, sensorStaticInfo->maxPictureH);
+    }
+
     /* Check wheather the private reprocessing is supported or not */
     isSupportPrivReprocessing = m_hasTagInList(
             sensorStaticInfo->capabilities,
@@ -3750,8 +3835,28 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableStreamConfigurat
 
     /* TODO: Add YUV reprocessing if necessary */
 
-    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream configuration list size */
-    streamConfigSize = yuvSizeListLength * 4;
+    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream configuration list size
+     * Only report sizes matching the native sensor aspect ratio for PRIV format.
+     * This forces CameraX to select a same-aspect-ratio preview resolution,
+     * ensuring the ViewPort FIT intersection covers the full sensor area
+     * for both Preview and ImageCapture. Without this, CameraX's
+     * filterSupportedSizes removes the 16:9 native resolution because
+     * the 4:3 viewport preference puts a smaller 4:3 size first in the
+     * sorted list, and both map to the same ConfigSize.PREVIEW class.
+     * We include all same-ratio sizes (e.g. 1920x1080 + 1280x720) so that
+     * CameraX VideoCapture can also find its desired recording resolution
+     * and proper min_frame_duration for frame rate negotiation.
+     * YUV format retains all sizes for ImageAnalysis compatibility.
+     */
+    int privSizeCount = 0;
+    for (int i = 0; i < yuvSizeListLength; i++) {
+        if (yuvSizeList[i][0] * sensorStaticInfo->maxPreviewH ==
+            yuvSizeList[i][1] * sensorStaticInfo->maxPreviewW) {
+            privSizeCount++;
+        }
+    }
+    if (privSizeCount == 0) privSizeCount = 1; /* fallback: at least first entry */
+    streamConfigSize = privSizeCount * 4;
     /* YUV output stream configuration list size */
     streamConfigSize += (yuvSizeListLength * 4) * (ARRAY_LENGTH(YUV_FORMATS));
     /* Stall output stream configuration list size */
@@ -3764,12 +3869,26 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableStreamConfigurat
     }
     streamConfigs->setCapacity(streamConfigSize);
 
-    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream supported size list */
-    for (int i = 0; i < yuvSizeListLength; i++) {
-        streamConfigs->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
-        streamConfigs->add(yuvSizeList[i][0]);
-        streamConfigs->add(yuvSizeList[i][1]);
-        streamConfigs->add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED: native aspect ratio sizes only */
+    {
+        bool privAdded = false;
+        for (int i = 0; i < yuvSizeListLength; i++) {
+            if (yuvSizeList[i][0] * sensorStaticInfo->maxPreviewH ==
+                yuvSizeList[i][1] * sensorStaticInfo->maxPreviewW) {
+                streamConfigs->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
+                streamConfigs->add(yuvSizeList[i][0]);
+                streamConfigs->add(yuvSizeList[i][1]);
+                streamConfigs->add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+                privAdded = true;
+            }
+        }
+        /* Fallback: if no match, add first entry */
+        if (!privAdded && yuvSizeListLength > 0) {
+            streamConfigs->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
+            streamConfigs->add(yuvSizeList[0][0]);
+            streamConfigs->add(yuvSizeList[0][1]);
+            streamConfigs->add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+        }
     }
 
     /* YUV output stream supported size list */
@@ -3856,6 +3975,8 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableMinFrameDuration
     int minDurationSize = 0;
     int64_t currentMinDuration = 0L;
     bool isSupportHighResolution = false;
+    int fallbackPreviewSizeList[1][SIZE_OF_RESOLUTION] = {{0, 0, 0}};
+    int fallbackPictureSizeList[1][SIZE_OF_RESOLUTION] = {{0, 0, 0}};
 
     if (sensorStaticInfo == NULL) {
         ALOGE("ERR(%s[%d]):Sensor static info is NULL", __FUNCTION__, __LINE__);
@@ -3883,8 +4004,60 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableMinFrameDuration
         jpegSizeListLength = sensorStaticInfo->frontPictureListMax;
     }
 
-    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream min frame duration list size */
-    minDurationSize = yuvSizeListLength * 4;
+    if (yuvSizeList == NULL || yuvSizeListLength <= 0
+            || jpegSizeList == NULL || jpegSizeListLength <= 0) {
+        if (cameraId == CAMERA_ID_BACK) {
+            if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+                yuvSizeList = sensorStaticInfo->frontPreviewList;
+                yuvSizeListLength = sensorStaticInfo->frontPreviewListMax;
+            }
+            if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+                jpegSizeList = sensorStaticInfo->frontPictureList;
+                jpegSizeListLength = sensorStaticInfo->frontPictureListMax;
+            }
+        } else {
+            if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+                yuvSizeList = sensorStaticInfo->rearPreviewList;
+                yuvSizeListLength = sensorStaticInfo->rearPreviewListMax;
+            }
+            if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+                jpegSizeList = sensorStaticInfo->rearPictureList;
+                jpegSizeListLength = sensorStaticInfo->rearPictureListMax;
+            }
+        }
+    }
+
+    if (yuvSizeList == NULL || yuvSizeListLength <= 0) {
+        fallbackPreviewSizeList[0][0] = sensorStaticInfo->maxPreviewW;
+        fallbackPreviewSizeList[0][1] = sensorStaticInfo->maxPreviewH;
+        yuvSizeList = fallbackPreviewSizeList;
+        yuvSizeListLength = 1;
+        ALOGW("WARN(%s[%d]):No preview size list for cameraId(%d), using maxPreview(%dx%d)",
+                __FUNCTION__, __LINE__, cameraId,
+                sensorStaticInfo->maxPreviewW, sensorStaticInfo->maxPreviewH);
+    }
+
+    if (jpegSizeList == NULL || jpegSizeListLength <= 0) {
+        fallbackPictureSizeList[0][0] = sensorStaticInfo->maxPictureW;
+        fallbackPictureSizeList[0][1] = sensorStaticInfo->maxPictureH;
+        jpegSizeList = fallbackPictureSizeList;
+        jpegSizeListLength = 1;
+        ALOGW("WARN(%s[%d]):No picture size list for cameraId(%d), using maxPicture(%dx%d)",
+                __FUNCTION__, __LINE__, cameraId,
+                sensorStaticInfo->maxPictureW, sensorStaticInfo->maxPictureH);
+    }
+
+    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream min frame duration list size
+     * Match the stream configuration: native aspect ratio sizes for PRIV */
+    int privDurCount = 0;
+    for (int i = 0; i < yuvSizeListLength; i++) {
+        if (yuvSizeList[i][0] * sensorStaticInfo->maxPreviewH ==
+            yuvSizeList[i][1] * sensorStaticInfo->maxPreviewW) {
+            privDurCount++;
+        }
+    }
+    if (privDurCount == 0) privDurCount = 1;
+    minDurationSize = privDurCount * 4;
     /* YUV output stream min frame duration list size */
     minDurationSize += (yuvSizeListLength * 4) * (ARRAY_LENGTH(YUV_FORMATS));
     /* Stall output stream configuration list size */
@@ -3893,12 +4066,25 @@ status_t ExynosCamera3MetadataConverter::m_createScalerAvailableMinFrameDuration
     minDurationSize += (1 * 4) * (ARRAY_LENGTH(RAW_FORMATS));
     minDurations->setCapacity(minDurationSize);
 
-    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED stream min frame duration list */
-    for (int i = 0; i < yuvSizeListLength; i++) {
-        minDurations->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
-        minDurations->add((int64_t)yuvSizeList[i][0]);
-        minDurations->add((int64_t)yuvSizeList[i][1]);
-        minDurations->add((int64_t)YUV_FORMAT_MIN_DURATION);
+    /* HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED: native aspect ratio sizes only */
+    {
+        bool privDurAdded = false;
+        for (int i = 0; i < yuvSizeListLength; i++) {
+            if (yuvSizeList[i][0] * sensorStaticInfo->maxPreviewH ==
+                yuvSizeList[i][1] * sensorStaticInfo->maxPreviewW) {
+                minDurations->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
+                minDurations->add((int64_t)yuvSizeList[i][0]);
+                minDurations->add((int64_t)yuvSizeList[i][1]);
+                minDurations->add((int64_t)YUV_FORMAT_MIN_DURATION);
+                privDurAdded = true;
+            }
+        }
+        if (!privDurAdded && yuvSizeListLength > 0) {
+            minDurations->add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
+            minDurations->add((int64_t)yuvSizeList[0][0]);
+            minDurations->add((int64_t)yuvSizeList[0][1]);
+            minDurations->add((int64_t)YUV_FORMAT_MIN_DURATION);
+        }
     }
 
     /* YUV output stream min frame duration list */
@@ -4004,6 +4190,7 @@ status_t ExynosCamera3MetadataConverter::m_createAeAvailableFpsRanges(const stru
     int ret = OK;
     int (*fpsRangesList)[2] = NULL;
     size_t fpsRangesLength = 0;
+    int fallbackFpsRangeList[1][2] = {{15000, 30000}};
 
     if (sensorStaticInfo == NULL) {
         ALOGE("ERR(%s[%d]):Sensor static info is NULL", __FUNCTION__, __LINE__);
@@ -4020,6 +4207,23 @@ status_t ExynosCamera3MetadataConverter::m_createAeAvailableFpsRanges(const stru
     } else { /* CAMERA_ID_FRONT */
         fpsRangesList = sensorStaticInfo->frontFPSList;
         fpsRangesLength = sensorStaticInfo->frontFPSListMax;
+    }
+
+    if (fpsRangesList == NULL || fpsRangesLength == 0) {
+        if (cameraId == CAMERA_ID_BACK) {
+            fpsRangesList = sensorStaticInfo->frontFPSList;
+            fpsRangesLength = sensorStaticInfo->frontFPSListMax;
+        } else {
+            fpsRangesList = sensorStaticInfo->rearFPSList;
+            fpsRangesLength = sensorStaticInfo->rearFPSListMax;
+        }
+    }
+
+    if (fpsRangesList == NULL || fpsRangesLength == 0) {
+        fpsRangesList = fallbackFpsRangeList;
+        fpsRangesLength = ARRAY_LENGTH(fallbackFpsRangeList);
+        ALOGW("WARN(%s[%d]):No fps range list for cameraId(%d), using fallback 15-30fps",
+                __FUNCTION__, __LINE__, cameraId);
     }
 
     fpsRanges->setCapacity(fpsRangesLength * 2);
@@ -4153,6 +4357,7 @@ void ExynosCamera3MetadataConverter::m_updateFaceDetectionMetaData(CameraMetadat
                     faceLandmarks[(i * FACE_LANDMARKS_MAX_INDEX) + RIGHT_EYE_Y] = -1;
                     faceLandmarks[(i * FACE_LANDMARKS_MAX_INDEX) + MOUTH_X] = -1;
                     faceLandmarks[(i * FACE_LANDMARKS_MAX_INDEX) + MOUTH_Y] = -1;
+                    [[fallthrough]];
                 case FACEDETECT_MODE_SIMPLE:
                     faceIds[i] = shot_ext->shot.dm.stats.faceIds[i];
                     /* Normalize the score into the range of [0, 100] */
@@ -4204,6 +4409,7 @@ void ExynosCamera3MetadataConverter::m_updateFaceDetectionMetaData(CameraMetadat
                 settings->update(ANDROID_STATISTICS_FACE_LANDMARKS, faceLandmarks,
                         detectedFaceCount * FACE_LANDMARKS_MAX_INDEX);
                 ALOGV("DEBUG(%s):dm.stats.faceLandmarks(%d)", __FUNCTION__, detectedFaceCount);
+                [[fallthrough]];
             case FACEDETECT_MODE_SIMPLE:
                 settings->update(ANDROID_STATISTICS_FACE_IDS, faceIds, detectedFaceCount);
                 ALOGV("DEBUG(%s):dm.stats.faceIds(%d)", __FUNCTION__, detectedFaceCount);

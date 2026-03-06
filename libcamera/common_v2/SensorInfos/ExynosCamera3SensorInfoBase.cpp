@@ -4583,7 +4583,360 @@ ExynosCamera3SensorS5K8B1Base::ExynosCamera3SensorS5K8B1Base() : ExynosCamera3Se
 
 ExynosCamera3SensorSR261Base::ExynosCamera3SensorSR261Base() : ExynosCamera3SensorInfoBase()
 {
+    /* SR261 2MP sensor - gvwifi uses this as its only FRONT camera */
+    maxPreviewW = 1920;
+    maxPreviewH = 1080;
+    maxPictureW = 1920;
+    maxPictureH = 1080;
+    maxVideoW = 1920;
+    maxVideoH = 1080;
+    maxSensorW = 1936;
+    maxSensorH = 1090;
+    sensorMarginW = 16;
+    sensorMarginH = 10;
 
+    maxThumbnailW = 512;
+    maxThumbnailH = 384;
+
+    minFps = 1;
+    maxFps = 30;
+    /* gvwifi SR261 follows Exynos7580 OTF camera chain used by stock blobs. */
+    flite3aaOtfSupport = true;
+    fNumberNum = 245;
+    fNumberDen = 100;
+    focalLengthNum = 185;
+    focalLengthDen = 100;
+    focusDistanceNum = 0;
+    focusDistanceDen = 0;
+    apertureNum = 227;
+    apertureDen = 100;
+
+    horizontalViewAngle[SIZE_RATIO_16_9] = 62.2f;
+    horizontalViewAngle[SIZE_RATIO_4_3] = 48.8f;
+    horizontalViewAngle[SIZE_RATIO_1_1] = 37.4f;
+    horizontalViewAngle[SIZE_RATIO_3_2] = 55.2f;
+    horizontalViewAngle[SIZE_RATIO_5_4] = 48.8f;
+    horizontalViewAngle[SIZE_RATIO_5_3] = 58.4f;
+    horizontalViewAngle[SIZE_RATIO_11_9] = 48.8f;
+    verticalViewAngle = 39.4f;
+    focalLengthIn35mmLength = 27;
+
+    maxZoomLevel = MAX_ZOOM_LEVEL;
+    maxZoomRatio = MAX_ZOOM_RATIO;
+
+    effectList =
+          EFFECT_NONE
+        | EFFECT_MONO
+        | EFFECT_NEGATIVE
+        /*| EFFECT_SOLARIZE*/
+        | EFFECT_SEPIA
+        | EFFECT_POSTERIZE
+        /*| EFFECT_WHITEBOARD*/
+        /*| EFFECT_BLACKBOARD*/
+        | EFFECT_RED_YELLOW
+        | EFFECT_BLUE
+        | EFFECT_COLD_VINTAGE
+        ;
+
+    hiddenEffectList =
+          EFFECT_AQUA
+        ;
+
+    flashModeList =
+          FLASH_MODE_OFF
+        /*| FLASH_MODE_AUTO*/
+        /*| FLASH_MODE_ON*/
+        /*| FLASH_MODE_RED_EYE*/
+        /*| FLASH_MODE_TORCH*/
+        ;
+
+    /* BNS / ISP LUT tables for SR261 (no BNS, 1936×1090 sensor, 16×10 margin) */
+    previewSizeLutMax           = sizeof(PREVIEW_SIZE_LUT_SR261) / (sizeof(int) * SIZE_OF_LUT);
+    pictureSizeLutMax           = sizeof(PICTURE_SIZE_LUT_SR261) / (sizeof(int) * SIZE_OF_LUT);
+    videoSizeLutMax             = sizeof(VIDEO_SIZE_LUT_SR261)   / (sizeof(int) * SIZE_OF_LUT);
+    vtcallSizeLutMax            = sizeof(VTCALL_SIZE_LUT_SR261)  / (sizeof(int) * SIZE_OF_LUT);
+    videoSizeLutHighSpeed60Max  = 0;
+    videoSizeLutHighSpeed120Max = 0;
+
+    previewSizeLut              = PREVIEW_SIZE_LUT_SR261;
+    pictureSizeLut              = PICTURE_SIZE_LUT_SR261;
+    videoSizeLut                = VIDEO_SIZE_LUT_SR261;
+    dualVideoSizeLut            = NULL;
+    vtcallSizeLut               = VTCALL_SIZE_LUT_SR261;
+    videoSizeLutHighSpeed60     = NULL;
+    videoSizeLutHighSpeed120    = NULL;
+    sizeTableSupport            = true;
+
+    /* Set the max of preview/picture/video lists */
+    frontPreviewListMax     = sizeof(SR261_PREVIEW_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    frontPictureListMax     = sizeof(SR261_PICTURE_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenFrontPreviewListMax = sizeof(SR261_HIDDEN_PREVIEW_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenFrontPictureListMax = sizeof(SR261_HIDDEN_PICTURE_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    thumbnailListMax        = sizeof(SR261_THUMBNAIL_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    frontVideoListMax       = sizeof(SR261_VIDEO_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenFrontVideoListMax = sizeof(SR261_HIDDEN_VIDEO_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    frontFPSListMax         = sizeof(SR261_FPS_RANGE_LIST) / (sizeof(int) * 2);
+    hiddenFrontFPSListMax   = sizeof(SR261_HIDDEN_FPS_RANGE_LIST) / (sizeof(int) * 2);
+
+    /* Keep rear aliases for front-only products exposing SR261 as camera 0. */
+    rearPreviewListMax      = frontPreviewListMax;
+    rearPictureListMax      = frontPictureListMax;
+    hiddenRearPreviewListMax = hiddenFrontPreviewListMax;
+    hiddenRearPictureListMax = hiddenFrontPictureListMax;
+    rearVideoListMax        = frontVideoListMax;
+    hiddenRearVideoListMax  = hiddenFrontVideoListMax;
+    rearFPSListMax          = frontFPSListMax;
+    hiddenRearFPSListMax    = hiddenFrontFPSListMax;
+    highSpeedVideoListMax       = 0;
+    highSpeedVideoFPSListMax    = 0;
+
+    /* Set supported preview/picture/video lists */
+    frontPreviewList        = SR261_PREVIEW_LIST;
+    frontPictureList        = SR261_PICTURE_LIST;
+    hiddenFrontPreviewList  = SR261_HIDDEN_PREVIEW_LIST;
+    hiddenFrontPictureList  = SR261_HIDDEN_PICTURE_LIST;
+    thumbnailList           = SR261_THUMBNAIL_LIST;
+    frontVideoList          = SR261_VIDEO_LIST;
+    hiddenFrontVideoList    = SR261_HIDDEN_VIDEO_LIST;
+    frontFPSList            = SR261_FPS_RANGE_LIST;
+    hiddenFrontFPSList      = SR261_HIDDEN_FPS_RANGE_LIST;
+
+    rearPreviewList         = frontPreviewList;
+    rearPictureList         = frontPictureList;
+    hiddenRearPreviewList   = hiddenFrontPreviewList;
+    hiddenRearPictureList   = hiddenFrontPictureList;
+    rearVideoList           = frontVideoList;
+    hiddenRearVideoList     = hiddenFrontVideoList;
+    rearFPSList             = frontFPSList;
+    hiddenRearFPSList       = hiddenFrontFPSList;
+    highSpeedVideoList      = NULL;
+    highSpeedVideoFPSList   = NULL;
+
+    /*
+    ** Camera HAL 3.2 Static Metadatas
+    **
+    ** The order of declaration follows the order of
+    ** Android Camera HAL3.2 Properties.
+    ** Please refer the "/system/media/camera/docs/docs.html"
+    */
+
+    /* lensFacing, supportedHwLevel are keys for selecting some availability table below */
+    supportedHwLevel = ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED;
+    /*
+     * gvwifi has only one physical camera (SR261 front-facing sensor at the
+     * top bezel).  Report it as FRONT so CameraX's CameraValidator, which
+     * always checks that a FRONT camera (LensFilter:0) is present before
+     * completing initialisation, does not fail.  When BACK was reported here
+     * CameraX retried 10 times and then threw CameraUnavailableException with
+     * "Available cameras: 0", crashing Aperture.
+     *
+     * Alignment with HAL1: ExynosSensorSR261Base in HAL1 populates both the
+     * front* and rear* list fields so SR261 works as camera 0 on gvwifi,
+     * but it does NOT override the effective lensFacing – that maps by camera
+     * ID in the HAL1 API.  The correct HAL3 equivalent is to leave lensFacing
+     * as FRONT and let the BACK-camera list remain empty.
+     */
+    lensFacing = ANDROID_LENS_FACING_FRONT;
+    switch (supportedHwLevel) {
+    case ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED:
+        capabilities = AVAILABLE_CAPABILITIES_LIMITED_BURST;
+        requestKeys = AVAILABLE_REQUEST_KEYS_LIMITED_FRONT;
+        resultKeys = AVAILABLE_RESULT_KEYS_LIMITED_FRONT;
+        characteristicsKeys = AVAILABLE_CHARACTERISTICS_KEYS_LIMITED;
+        capabilitiesLength = ARRAY_LENGTH(AVAILABLE_CAPABILITIES_LIMITED_BURST);
+        requestKeysLength = ARRAY_LENGTH(AVAILABLE_REQUEST_KEYS_LIMITED_FRONT);
+        resultKeysLength = ARRAY_LENGTH(AVAILABLE_RESULT_KEYS_LIMITED_FRONT);
+        characteristicsKeysLength = ARRAY_LENGTH(AVAILABLE_CHARACTERISTICS_KEYS_LIMITED);
+        break;
+    case ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_FULL:
+        capabilities = AVAILABLE_CAPABILITIES_FULL;
+        requestKeys = AVAILABLE_REQUEST_KEYS_FULL;
+        resultKeys = AVAILABLE_RESULT_KEYS_FULL;
+        characteristicsKeys = AVAILABLE_CHARACTERISTICS_KEYS_FULL;
+        capabilitiesLength = ARRAY_LENGTH(AVAILABLE_CAPABILITIES_FULL);
+        requestKeysLength = ARRAY_LENGTH(AVAILABLE_REQUEST_KEYS_FULL);
+        resultKeysLength = ARRAY_LENGTH(AVAILABLE_RESULT_KEYS_FULL);
+        characteristicsKeysLength = ARRAY_LENGTH(AVAILABLE_CHARACTERISTICS_KEYS_FULL);
+        break;
+    case ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY:
+        capabilities = AVAILABLE_CAPABILITIES_LEGACY;
+        requestKeys = AVAILABLE_REQUEST_KEYS_LEGACY;
+        resultKeys = AVAILABLE_RESULT_KEYS_LEGACY;
+        characteristicsKeys = AVAILABLE_CHARACTERISTICS_KEYS_LEGACY;
+        capabilitiesLength = ARRAY_LENGTH(AVAILABLE_CAPABILITIES_LEGACY);
+        requestKeysLength = ARRAY_LENGTH(AVAILABLE_REQUEST_KEYS_LEGACY);
+        resultKeysLength = ARRAY_LENGTH(AVAILABLE_RESULT_KEYS_LEGACY);
+        characteristicsKeysLength = ARRAY_LENGTH(AVAILABLE_CHARACTERISTICS_KEYS_LEGACY);
+        break;
+    default:
+        break;
+    }
+    /* SR261 has no flash unit; force the no-flash AE/AF mode sets regardless
+     * of the lensFacing value reported above. */
+    aeModes = AVAILABLE_AE_MODES_FRONT;
+    afModes = AVAILABLE_AF_MODES_FRONT;
+    aeModesLength = ARRAY_LENGTH(AVAILABLE_AE_MODES_FRONT);
+    afModesLength = ARRAY_LENGTH(AVAILABLE_AF_MODES_FRONT);
+
+
+    /* Android ColorCorrection Static Metadata */
+    colorAberrationModes = AVAILABLE_COLOR_CORRECTION_ABERRATION_MODES;
+    colorAberrationModesLength = ARRAY_LENGTH(AVAILABLE_COLOR_CORRECTION_ABERRATION_MODES);
+
+    /* Android Control Static Metadata */
+    antiBandingModes = AVAILABLE_ANTIBANDING_MODES;
+#if defined(USE_SUBDIVIDED_EV)
+    exposureCompensationRange[MIN] = -20;
+    exposureCompensationRange[MAX] = 20;
+    exposureCompensationStep = 0.1f;
+#else
+    exposureCompensationRange[MIN] = -4;
+    exposureCompensationRange[MAX] = 4;
+    exposureCompensationStep = 0.5f;
+#endif
+    effectModes = AVAILABLE_EFFECT_MODES;
+    sceneModes = AVAILABLE_SCENE_MODES;
+    videoStabilizationModes = AVAILABLE_VIDEO_STABILIZATION_MODES;
+    awbModes = AVAILABLE_AWB_MODES;
+    controlModes = AVAILABLE_CONTROL_MODES;
+    controlModesLength = ARRAY_LENGTH(AVAILABLE_CONTROL_MODES);
+    max3aRegions[AE] = 0;
+    max3aRegions[AWB] = 0;
+    max3aRegions[AF] = 0;
+    sceneModeOverrides = SCENE_MODE_OVERRIDES;
+    aeLockAvailable = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
+    awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
+    antiBandingModesLength = ARRAY_LENGTH(AVAILABLE_ANTIBANDING_MODES);
+    effectModesLength = ARRAY_LENGTH(AVAILABLE_EFFECT_MODES);
+    sceneModesLength = ARRAY_LENGTH(AVAILABLE_SCENE_MODES);
+    videoStabilizationModesLength = ARRAY_LENGTH(AVAILABLE_VIDEO_STABILIZATION_MODES);
+    awbModesLength = ARRAY_LENGTH(AVAILABLE_AWB_MODES);
+    sceneModeOverridesLength = ARRAY_LENGTH(SCENE_MODE_OVERRIDES);
+
+    /* Android Edge Static Metadata */
+    edgeModes = AVAILABLE_EDGE_MODES;
+    edgeModesLength = ARRAY_LENGTH(AVAILABLE_EDGE_MODES);
+
+    /* Android Flash Static Metadata */
+    flashAvailable = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+    chargeDuration = 0L;
+    colorTemperature = 0;
+    maxEnergy = 0;
+
+    /* Android Hot Pixel Static Metadata */
+    hotPixelModes = AVAILABLE_HOT_PIXEL_MODES;
+    hotPixelModesLength = ARRAY_LENGTH(AVAILABLE_HOT_PIXEL_MODES);
+
+    /* Android Lens Static Metadata */
+    /* Both aperture and fNumber represent the same physical f-stop value.
+     * Set them identical so HAL3 ANDROID_LENS_APERTURE result metadata
+     * matches ANDROID_LENS_INFO_AVAILABLE_APERTURES static characteristics. */
+    aperture = 2.45f;
+    fNumber = 2.45f;
+    filterDensity = 0.0f;
+    focalLength = 1.85f;
+    focalLengthIn35mmLength = 27;
+    hyperFocalDistance = 0.0f;
+    minimumFocusDistance = 0.0f;   /* fixed-focus: focusdistance=0 means focus at infinity */
+    shadingMapSize[WIDTH] = 1;
+    shadingMapSize[HEIGHT] = 1;
+    /* SR261 is fixed-focus (minimumFocusDistance=0) so focus distance is
+     * not calibrated — use UNCALIBRATED as required by CDD for fixed-focus. */
+    focusDistanceCalibration = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+    opticalAxisAngle[0] = 0.0f;
+    opticalAxisAngle[1] = 0.0f;
+    lensPosition[X_3D] = 0.0f;
+    lensPosition[Y_3D] = 20.0f;
+    lensPosition[Z_3D] = 0.0f;
+    opticalStabilization = AVAILABLE_OPTICAL_STABILIZATION;
+    opticalStabilizationLength = ARRAY_LENGTH(AVAILABLE_OPTICAL_STABILIZATION);
+
+    /* Android Noise Reduction Static Metadata */
+    noiseReductionModes = AVAILABLE_NOISE_REDUCTION_MODES;
+    noiseReductionModesLength = ARRAY_LENGTH(AVAILABLE_NOISE_REDUCTION_MODES);
+
+    /* Android Request Static Metadata */
+    maxNumOutputStreams[RAW] = 1; //RAW
+    maxNumOutputStreams[PROCESSED] = 3; //PROC
+    maxNumOutputStreams[PROCESSED_STALL] = 1; //PROC_STALL
+    maxNumInputStreams = 0;
+    maxPipelineDepth = 7;
+    partialResultCount = 1;
+
+    /* Android Scaler Static Metadata */
+    zoomSupport = true;
+    smoothZoomSupport = false;
+    maxZoomLevel = MAX_ZOOM_LEVEL;
+    maxZoomRatio = MAX_ZOOM_RATIO;
+    stallDurations = AVAILABLE_STALL_DURATIONS;
+    croppingType = ANDROID_SCALER_CROPPING_TYPE_FREEFORM;
+    stallDurationsLength = ARRAY_LENGTH(AVAILABLE_STALL_DURATIONS);
+    colorTransformMatrix1 = UNIT_MATRIX_SR261_3X3;
+    colorTransformMatrix2 = UNIT_MATRIX_SR261_3X3;
+    forwardMatrix1 = UNIT_MATRIX_SR261_3X3;
+    forwardMatrix2 = UNIT_MATRIX_SR261_3X3;
+    calibration1 = UNIT_MATRIX_SR261_3X3;
+    calibration2 = UNIT_MATRIX_SR261_3X3;
+
+    /* Android Sensor Static Metadata */
+    sensitivityRange[MIN] = 100;
+    sensitivityRange[MAX] = 1600;
+    colorFilterArrangement = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
+    exposureTimeRange[MIN] = 14000L;
+    exposureTimeRange[MAX] = 125000000L;
+    maxFrameDuration = 500000000L;
+    /* Physical size of the full pixel array (1936x1090).
+     * Derived from hFOV=62.2 deg at focalLength=1.85mm and active 1920px width:
+     * activeW = 2*1.85*tan(31.1 deg) = 2.234 mm
+     * pixelPitch = 2.234/1920 = 1.164 um
+     * fullW = 1936*1.164um = 2.253mm, fullH = 1090*1.164um = 1.269mm
+     * Previous values {2.44, 1.83} had wrong 4:3 aspect for a 16:9 sensor. */
+    sensorPhysicalSize[WIDTH] = 2.25f;
+    sensorPhysicalSize[HEIGHT] = 1.27f;
+    whiteLevel = 4000;
+    timestampSource = ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+    referenceIlluminant1 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT;
+    referenceIlluminant2 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT;
+    blackLevelPattern[R] = 1000;
+    blackLevelPattern[GR] = 1000;
+    blackLevelPattern[GB] = 1000;
+    blackLevelPattern[B] = 1000;
+    maxAnalogSensitivity = 800;
+    orientation = FRONT_ROTATION;
+    profileHueSatMapDimensions[HUE] = 1;
+    profileHueSatMapDimensions[SATURATION] = 2;
+    profileHueSatMapDimensions[VALUE] = 1;
+    testPatternModes = AVAILABLE_TEST_PATTERN_MODES;
+    testPatternModesLength = ARRAY_LENGTH(AVAILABLE_TEST_PATTERN_MODES);
+
+    /* Android Statistics Static Metadata */
+    faceDetectModes = AVAILABLE_FACE_DETECT_MODES;
+    faceDetectModesLength = ARRAY_LENGTH(AVAILABLE_FACE_DETECT_MODES);
+    histogramBucketCount = 64;
+    maxNumDetectedFaces = 16;
+    maxHistogramCount = 1000;
+    maxSharpnessMapValue = 1000;
+    sharpnessMapSize[0] = 64;
+    sharpnessMapSize[1] = 64;
+    hotPixelMapModes = AVAILABLE_HOT_PIXEL_MAP_MODES;
+    hotPixelMapModesLength = ARRAY_LENGTH(AVAILABLE_HOT_PIXEL_MAP_MODES);
+    lensShadingMapModes = AVAILABLE_LENS_SHADING_MAP_MODES;
+    lensShadingMapModesLength = ARRAY_LENGTH(AVAILABLE_LENS_SHADING_MAP_MODES);
+    shadingAvailableModes = SHADING_AVAILABLE_MODES;
+    shadingAvailableModesLength = ARRAY_LENGTH(SHADING_AVAILABLE_MODES);
+
+    /* Android Tone Map Static Metadata */
+    tonemapCurvePoints = 128;
+    toneMapModes = AVAILABLE_TONE_MAP_MODES;
+    toneMapModesLength = ARRAY_LENGTH(AVAILABLE_TONE_MAP_MODES);
+
+    /* Android LED Static Metadata */
+    leds = AVAILABLE_LEDS;
+    ledsLength = ARRAY_LENGTH(AVAILABLE_LEDS);
+
+    /* Android Sync Static Metadata */
+    maxLatency = ANDROID_SYNC_MAX_LATENCY_PER_FRAME_CONTROL; //0
+    /* END of Camera HAL 3.2 Static Metadatas */
 };
 
 ExynosCamera3SensorSR544Base::ExynosCamera3SensorSR544Base() : ExynosCamera3SensorInfoBase()

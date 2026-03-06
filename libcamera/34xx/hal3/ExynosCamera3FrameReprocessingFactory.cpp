@@ -115,10 +115,8 @@ status_t ExynosCamera3FrameReprocessingFactory::create(__unused bool active)
 
     ret = m_pipes[INDEX(leaderPipe)]->setControl(V4L2_CID_IS_END_OF_STREAM, 1);
     if (ret != NO_ERROR) {
-        CLOGE2("%s V4L2_CID_IS_END_OF_STREAM fail, ret(%d)",
-                __FUNCTION__, __LINE__, m_pipes[INDEX(leaderPipe)]->getPipeName(), ret);
-        /* TODO: exception handling */
-        return INVALID_OPERATION;
+        CLOGW2("%s V4L2_CID_IS_END_OF_STREAM fail on %s, ret(%d). Continue without EOS init.",
+                __FUNCTION__, m_pipes[INDEX(leaderPipe)]->getPipeName(), ret);
     }
 
     m_setCreate(true);

@@ -3556,7 +3556,7 @@ status_t ExynosCamera1Parameters::checkColorEffectMode(const CameraParameters& p
             newEffectMode = EFFECT_BLACKBOARD;
         } else if (!strcmp(strNewEffectMode, CameraParameters::EFFECT_AQUA)) {
             newEffectMode = EFFECT_AQUA;
-        } else if (!strcmp(strNewEffectMode, CameraParameters::EFFECT_POINT_BLUE)) {
+        } else if (!strcmp(strNewEffectMode, "point-blue")) {
             newEffectMode = EFFECT_BLUE;
         } else if (!strcmp(strNewEffectMode, "point-red-yellow")) {
             newEffectMode = EFFECT_RED_YELLOW;
@@ -4075,7 +4075,7 @@ status_t ExynosCamera1Parameters::checkBrightness(const CameraParameters& params
 /* F/W's middle value is 3, and step is -2, -1, 0, 1, 2 */
 void ExynosCamera1Parameters::m_setBrightness(int brightness)
 {
-    setMetaCtlBrightness(&m_metadata, brightness + IS_BRIGHTNESS_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlBrightness(&m_metadata, brightness + 0 + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera1Parameters::getBrightness(void)
@@ -4083,7 +4083,7 @@ int ExynosCamera1Parameters::getBrightness(void)
     int32_t brightness = 0;
 
     getMetaCtlBrightness(&m_metadata, &brightness);
-    return brightness - IS_BRIGHTNESS_DEFAULT - FW_CUSTOM_OFFSET;
+    return brightness - 0 - FW_CUSTOM_OFFSET;
 }
 
 status_t ExynosCamera1Parameters::checkSaturation(const CameraParameters& params)
@@ -4121,7 +4121,7 @@ status_t ExynosCamera1Parameters::checkSaturation(const CameraParameters& params
 
 void ExynosCamera1Parameters::m_setSaturation(int saturation)
 {
-    setMetaCtlSaturation(&m_metadata, saturation + IS_SATURATION_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlSaturation(&m_metadata, saturation + SATURATION_DEFAULT + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera1Parameters::getSaturation(void)
@@ -4129,7 +4129,7 @@ int ExynosCamera1Parameters::getSaturation(void)
     int32_t saturation = 0;
 
     getMetaCtlSaturation(&m_metadata, &saturation);
-    return saturation - IS_SATURATION_DEFAULT - FW_CUSTOM_OFFSET;
+    return saturation - SATURATION_DEFAULT - FW_CUSTOM_OFFSET;
 }
 
 status_t ExynosCamera1Parameters::checkSharpness(const CameraParameters& params)
@@ -4178,38 +4178,38 @@ void ExynosCamera1Parameters::m_setSharpness(int sharpness)
     int default_noise_strength = 0;
 #endif
 
-    int newSharpness = sharpness + IS_SHARPNESS_DEFAULT;
+    int newSharpness = sharpness + SHARPNESS_DEFAULT;
     enum processing_mode edge_mode = default_edge_mode;
     enum processing_mode noise_mode = default_noise_mode;
     int edge_strength = default_edge_strength;
     int noise_strength = default_noise_strength;
 
     switch (newSharpness) {
-    case IS_SHARPNESS_MINUS_2:
+    case SHARPNESS_MINUS_2:
         edge_mode = default_edge_mode;
         noise_mode = default_noise_mode;
         edge_strength = default_edge_strength;
         noise_strength = 10;
         break;
-    case IS_SHARPNESS_MINUS_1:
+    case SHARPNESS_MINUS_1:
         edge_mode = default_edge_mode;
         noise_mode = default_noise_mode;
         edge_strength = default_edge_strength;
         noise_strength = (10 + default_noise_strength + 1) / 2;
         break;
-    case IS_SHARPNESS_DEFAULT:
+    case SHARPNESS_DEFAULT:
         edge_mode = default_edge_mode;
         noise_mode = default_noise_mode;
         edge_strength = default_edge_strength;
         noise_strength = default_noise_strength;
         break;
-    case IS_SHARPNESS_PLUS_1:
+    case SHARPNESS_PLUS_1:
         edge_mode = default_edge_mode;
         noise_mode = default_noise_mode;
         edge_strength = (10 + default_edge_strength + 1) / 2;
         noise_strength = default_noise_strength;
         break;
-    case IS_SHARPNESS_PLUS_2:
+    case SHARPNESS_PLUS_2:
         edge_mode = default_edge_mode;
         noise_mode = default_noise_mode;
         edge_strength = 10;
@@ -4248,24 +4248,24 @@ int ExynosCamera1Parameters::getSharpness(void)
     getMetaCtlSharpness(&m_metadata, &edge_mode, &edge_sharpness, &noise_mode, &noise_sharpness);
 
     if(noise_sharpness == 10 && edge_sharpness == default_edge_sharpness) {
-        sharpness = IS_SHARPNESS_MINUS_2;
+        sharpness = SHARPNESS_MINUS_2;
     } else if(noise_sharpness == (10 + default_noise_sharpness + 1) / 2
             && edge_sharpness == default_edge_sharpness) {
-        sharpness = IS_SHARPNESS_MINUS_1;
+        sharpness = SHARPNESS_MINUS_1;
     } else if(noise_sharpness == default_noise_sharpness
             && edge_sharpness == default_edge_sharpness) {
-        sharpness = IS_SHARPNESS_DEFAULT;
+        sharpness = SHARPNESS_DEFAULT;
     } else if(noise_sharpness == default_noise_sharpness
             && edge_sharpness == (10 + default_edge_sharpness + 1) / 2) {
-        sharpness = IS_SHARPNESS_PLUS_1;
+        sharpness = SHARPNESS_PLUS_1;
     } else if(noise_sharpness == default_noise_sharpness
             && edge_sharpness == 10) {
-        sharpness = IS_SHARPNESS_PLUS_2;
+        sharpness = SHARPNESS_PLUS_2;
     } else {
-        sharpness = IS_SHARPNESS_DEFAULT;
+        sharpness = SHARPNESS_DEFAULT;
     }
 
-    return sharpness - IS_SHARPNESS_DEFAULT;
+    return sharpness - SHARPNESS_DEFAULT;
 }
 
 status_t ExynosCamera1Parameters::checkHue(const CameraParameters& params)
@@ -4294,7 +4294,7 @@ status_t ExynosCamera1Parameters::checkHue(const CameraParameters& params)
 
 void ExynosCamera1Parameters::m_setHue(int hue)
 {
-    setMetaCtlHue(&m_metadata, hue + IS_HUE_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlHue(&m_metadata, hue + 0 + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera1Parameters::getHue(void)
@@ -4302,7 +4302,7 @@ int ExynosCamera1Parameters::getHue(void)
     int32_t hue = 0;
 
     getMetaCtlHue(&m_metadata, &hue);
-    return hue - IS_HUE_DEFAULT - FW_CUSTOM_OFFSET;
+    return hue - 0 - FW_CUSTOM_OFFSET;
 }
 
 status_t ExynosCamera1Parameters::checkIso(const CameraParameters& params)
@@ -4386,17 +4386,17 @@ status_t ExynosCamera1Parameters::checkContrast(const CameraParameters& params)
     CLOGD("DEBUG(%s):strNewContrast %s", "setParameters", strNewContrast);
 
     if (!strcmp(strNewContrast, "auto"))
-        newContrast = IS_CONTRAST_DEFAULT;
+        newContrast = CONTRAST_DEFAULT;
     else if (!strcmp(strNewContrast, "-2"))
-        newContrast = IS_CONTRAST_MINUS_2;
+        newContrast = CONTRAST_MINUS_2;
     else if (!strcmp(strNewContrast, "-1"))
-        newContrast = IS_CONTRAST_MINUS_1;
+        newContrast = CONTRAST_MINUS_1;
     else if (!strcmp(strNewContrast, "0"))
-        newContrast = IS_CONTRAST_DEFAULT;
+        newContrast = CONTRAST_DEFAULT;
     else if (!strcmp(strNewContrast, "1"))
-        newContrast = IS_CONTRAST_PLUS_1;
+        newContrast = CONTRAST_PLUS_1;
     else if (!strcmp(strNewContrast, "2"))
-        newContrast = IS_CONTRAST_PLUS_2;
+        newContrast = CONTRAST_PLUS_2;
     else {
         CLOGE("ERR(%s):Invalid contrast value(%s)", __FUNCTION__, strNewContrast);
         return BAD_VALUE;

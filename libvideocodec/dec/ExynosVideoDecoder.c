@@ -57,7 +57,7 @@
 
 /* #define LOG_NDEBUG 0 */
 #define LOG_TAG "ExynosVideoDecoder"
-#include <utils/Log.h>
+#include <log/log.h>
 
 #define MAX_INPUTBUFFER_COUNT 32
 #define MAX_OUTPUTBUFFER_COUNT 32

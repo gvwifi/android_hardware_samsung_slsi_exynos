@@ -21,6 +21,8 @@ LOCAL_PRELINK_MODULE := false
 LOCAL_SHARED_LIBRARIES := liblog libutils libcutils libexynosutils \
 			  libexynosv4l2 libsync libion libmpp
 
+LOCAL_HEADER_LIBRARIES += libhardware_headers gl_headers
+
 ifeq ($(BOARD_DISABLE_HWC_DEBUG), true)
 	LOCAL_CFLAGS += -DDISABLE_HWC_DEBUG
 endif
@@ -39,7 +41,8 @@ endif
 LOCAL_CFLAGS += -DLOG_TAG=\"hwcutils\"
 LOCAL_CFLAGS += -DHLOG_CODE=4
 LOCAL_C_INCLUDES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include \
+	$(addprefix $(TOP)/, $(TARGET_SPECIFIC_HEADER_PATH)) \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/include \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include \
 	$(LOCAL_PATH)/../include \
@@ -54,9 +57,6 @@ LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libvppdisplay
 else
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libdisplay
 endif
-
-LOCAL_ADDITIONAL_DEPENDENCIES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr
 
 ifeq ($(BOARD_HDMI_INCAPABLE), true)
 LOCAL_C_INCLUDES += $(TOP)/hardware/samsung_slsi/exynos/libhdmi_dummy
@@ -103,6 +103,7 @@ endif
 include $(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libhwcutilsmodule/Android.mk
 
 LOCAL_MODULE := libhwcutils
+LOCAL_VENDOR_MODULE := true
 
 include $(TOP)/hardware/samsung_slsi/exynos/BoardConfigCFlags.mk
 include $(BUILD_SHARED_LIBRARY)

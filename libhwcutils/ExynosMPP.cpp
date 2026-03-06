@@ -62,7 +62,7 @@ ExynosMPP::~ExynosMPP()
     if (mBufferFreeThread != NULL) {
         mBufferFreeThread->mRunning = false;
         mBufferFreeThread->requestExitAndWait();
-        delete mBufferFreeThread;
+        // sp<> handles memory, no manual delete needed
     }
 }
 

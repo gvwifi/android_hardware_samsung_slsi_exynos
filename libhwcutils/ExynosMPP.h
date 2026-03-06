@@ -7,6 +7,7 @@
 #include <utils/Thread.h>
 #include <utils/Condition.h>
 #include <utils/List.h>
+#include <utils/StrongPointer.h>
 
 #define FIRST_PRESCALER_THRESHOLD 4
 #define SECOND_PRESCALER_THRESHOLD 8
@@ -102,7 +103,7 @@ class ExynosMPP {
         int                             mS3DMode;
         bool                            mDoubleOperation;
         android::List<buffer_handle_t > mFreedBuffers;
-        BufferFreeThread                *mBufferFreeThread;
+        android::sp<BufferFreeThread>   mBufferFreeThread;
         android::Mutex                  mMutex;
         size_t                          mNumAvailableDstBuffers;
 

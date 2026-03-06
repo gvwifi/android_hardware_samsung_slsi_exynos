@@ -95,7 +95,7 @@ status_t ExynosCameraPipeJpeg::startThread(void)
         return INVALID_OPERATION;
     }
 
-    m_mainThread->run();
+    m_mainThread->run("ExynosThread");
 
     CLOGI("INFO(%s[%d]):startThread is succeed (%d)", __FUNCTION__, __LINE__, getPipeId());
 
@@ -125,7 +125,18 @@ status_t ExynosCameraPipeJpeg::m_run(void)
     pictureRect.colorFormat = m_parameters->getHwPictureFormat();
     pictureRect.colorFormat = JPEG_INPUT_COLOR_FMT;
 
-    m_parameters->getPictureSize(&pictureRect.w, &pictureRect.h);
+    if (m_parameters->getHalVersion() == IS_HAL_VER_3_2) {
+        /*
+         * HAL3: GSC (PIPE_GSC_PICTURE) is now enabled for front camera via
+         * USE_GSC_FOR_CAPTURE_FRONT=true.  GSC scales the ISP SCP output to
+         * the configured picture size (e.g. 1920x1080 for 16:9).  The JPEG
+         * encoder input is the GSC output buffer which is already at the
+         * exact picture dimensions, so getPictureSize() is correct here.
+         */
+        m_parameters->getPictureSize(&pictureRect.w, &pictureRect.h);
+    } else {
+        m_parameters->getPictureSize(&pictureRect.w, &pictureRect.h);
+    }
     m_parameters->getThumbnailSize(&thumbnailRect.w, &thumbnailRect.h);
 
     CLOGD("DEBUG(%s[%d]):picture size(%dx%d), thumbnail size(%dx%d)",
@@ -258,11 +269,13 @@ status_t ExynosCameraPipeJpeg::m_run(void)
         goto jpeg_encode_done;
     }
 
+    CLOGD("BEFORE encode: jpegBuf.size[0]=%u [1]=%u [2]=%u", jpegBuf.size[0], jpegBuf.size[1], jpegBuf.size[2]);
     if (m_jpegEnc.encode((int *)&jpegBuf.size, &exifInfo, (char **)jpegBuf.addr, m_parameters->getDebugAttribute())) {
         CLOGE("ERR(%s):m_jpegEnc.encode() fail", __FUNCTION__);
         ret = INVALID_OPERATION;
         goto jpeg_encode_done;
     }
+    CLOGD("AFTER encode: jpegBuf.size[0]=%u [1]=%u [2]=%u", jpegBuf.size[0], jpegBuf.size[1], jpegBuf.size[2]);
 
     newFrame->setJpegSize(jpegBuf.size[0]);
 
@@ -281,6 +294,19 @@ jpeg_encode_done:
             jpegBuf.fd[0], jpegBuf.size[0] + jpegBuf.size[1] + jpegBuf.size[2]);
         CLOGD("[pictureW %d][pictureH %d][pictureFormat %d]",
             pictureRect.w, pictureRect.h, pictureRect.colorFormat);
+
+        newFrame->setJpegSize(0);
+        newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_ERROR);
+
+        ret = newFrame->setEntityState(getPipeId(), ENTITY_STATE_FRAME_DONE);
+        if (ret < 0) {
+            CLOGE("ERR(%s[%d]):set entity state fail, ret(%d)", __FUNCTION__, __LINE__, ret);
+            return ret;
+        }
+
+        /* Push failed frame too, so upper layer can return an error buffer and continue streaming. */
+        m_outputFrameQ->pushProcessQ(&newFrame);
+        ret = NO_ERROR;
     }
 
     if (m_jpegEnc.flagCreate() == true)

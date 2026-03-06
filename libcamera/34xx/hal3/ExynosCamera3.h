@@ -220,7 +220,8 @@ private:
     status_t    m_popRequest(ExynosCameraRequest **request);
     status_t    m_deleteRequest(uint32_t frameCount);
     status_t    m_pushResult(uint32_t frameCount, struct camera2_shot_ext *src_ext);
-    status_t    m_pushJpegResult(ExynosCameraFrame *frame, int size, ExynosCameraBuffer *buffer);
+    status_t    m_pushJpegResult(ExynosCameraFrame *frame, int size, ExynosCameraBuffer *buffer,
+                                 camera3_buffer_status_t bufferStatus = CAMERA3_BUFFER_STATUS_OK);
     ExynosCameraRequest*    m_popResult(CameraMetadata &request, uint32_t frameCount);
     bool        m_needNotify(ExynosCameraRequest *request);
     void        m_updateCurrentShot(void);
@@ -310,6 +311,7 @@ private:
     bool                            m_flushWaitEnable;
     bool                            m_factoryStartFlag;
     bool                            m_flushFlag;
+    bool                            m_flushInProgress;
     bool                            m_flagStartFrameFactory;
     bool                            m_flagStartReprocessingFrameFactory;
     bool                            m_flagBayerRequest;

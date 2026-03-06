@@ -183,10 +183,10 @@ status_t CreateWorker::start()
         break;
     case FRAMEMGR_OPER::SLIENT:
         m_setEnable(true);
-        m_thread->run();
+        m_thread->run("ExynosThread");
 
         if (m_thread->isRunning() == false)
-            m_thread->run();
+            m_thread->run("ExynosThread");
         break;
     case FRAMEMGR_OPER::NONE:
     default:
@@ -249,7 +249,7 @@ ExynosCameraFrame* CreateWorker::m_execute()
     case FRAMEMGR_OPER::SLIENT:
         m_worklist->popProcessQ(&frame);
         if (frame == NULL) {
-            ret = m_thread->run();
+            ret = m_thread->run("ExynosThread");
             m_worklist->waitAndPopProcessQ(&frame);
         }
 
@@ -260,7 +260,7 @@ ExynosCameraFrame* CreateWorker::m_execute()
                 __FUNCTION__, __LINE__, ret, m_thread->isRunning());
         }
 
-        m_thread->run();
+        m_thread->run("ExynosThread");
         break;
     case FRAMEMGR_OPER::NONE:
     default:
@@ -452,7 +452,7 @@ status_t DeleteWorker::start()
         m_setEnable(true);
 
         if (m_thread->isRunning() == false)
-            m_thread->run();
+            m_thread->run("ExynosThread");
         break;
     case FRAMEMGR_OPER::NONE:
     default:
@@ -500,7 +500,7 @@ status_t DeleteWorker::m_execute(ExynosCameraFrame* frame)
         break;
     case FRAMEMGR_OPER::SLIENT:
         m_worklist->pushProcessQ(&frame);
-        m_thread->run();
+        m_thread->run("ExynosThread");
         break;
     case FRAMEMGR_OPER::NONE:
     default:

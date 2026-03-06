@@ -34,9 +34,9 @@
 #include "pthread.h"
 
 #ifdef USE_ONE_INTERFACE_FILE
-#define SET_METHOD(m) m : HAL_camera_device_##m
+#define SET_METHOD(m) .m = HAL_camera_device_##m
 #endif
-#define SET_METHOD3(m) m : HAL3_camera_device_##m
+#define SET_METHOD3(m) .m = HAL3_camera_device_##m
 
 #define MAX_NUM_OF_CAMERA 2
 
@@ -45,17 +45,25 @@
 
 namespace android {
 
-static CameraInfo sCameraInfo[] = {
+static camera_info sCameraInfo[] = {
 #if !defined(BOARD_FRONT_CAMERA_ONLY_USE)
     {
         CAMERA_FACING_BACK,
         BACK_ROTATION,  /* orientation */
     },
 #endif
+#if defined(BOARD_FRONT_CAMERA_ONLY_USE)
+    /* Front-only products expose a single front camera as public ID 0. */
     {
         CAMERA_FACING_FRONT,
         FRONT_ROTATION,  /* orientation */
     }
+#else
+    {
+        CAMERA_FACING_FRONT,
+        FRONT_ROTATION,  /* orientation */
+    }
+#endif
 };
 
 /* This struct used in device3.3 service arbitration */
@@ -455,11 +463,11 @@ static camera3_device_ops_t camera_device3_ops = {
         SET_METHOD3(get_metadata_vendor_tag_ops),
         SET_METHOD3(dump),
         SET_METHOD3(flush),
-        {0} /* reserved for future use */
+        0 /* reserved for future use */
 };
 
 static hw_module_methods_t mCameraHwModuleMethods = {
-            open : HAL3_camera_device_open
+            .open = HAL3_camera_device_open
 };
 
 /*
@@ -467,25 +475,25 @@ static hw_module_methods_t mCameraHwModuleMethods = {
  */
 extern "C" {
     camera_module_t HAL_MODULE_INFO_SYM = {
-      common : {
-          tag                : HARDWARE_MODULE_TAG,
-          module_api_version : CAMERA_MODULE_API_VERSION_2_4,
-          hal_api_version    : HARDWARE_HAL_API_VERSION,
-          id                 : CAMERA_HARDWARE_MODULE_ID,
-          name               : "Exynos Camera HAL3",
-          author             : "Samsung Electronics Inc",
-          methods            : &mCameraHwModuleMethods,
-          dso                : NULL,
-          reserved           : {0},
+      .common = {
+          .tag                = HARDWARE_MODULE_TAG,
+          .module_api_version = CAMERA_MODULE_API_VERSION_2_4,
+          .hal_api_version    = HARDWARE_HAL_API_VERSION,
+          .id                 = CAMERA_HARDWARE_MODULE_ID,
+          .name               = "Exynos Camera HAL3",
+          .author             = "Samsung Electronics Inc",
+          .methods            = &mCameraHwModuleMethods,
+          .dso                = NULL,
+          .reserved           = {0},
       },
-      get_number_of_cameras : HAL_getNumberOfCameras,
-      get_camera_info       : HAL_getCameraInfo,
-      set_callbacks         : HAL_set_callbacks,
-      get_vendor_tag_ops    : HAL_get_vendor_tag_ops,
-      open_legacy           : HAL_open_legacy,
-      set_torch_mode        : HAL_set_torch_mode,
-      init                  : HAL_init,
-      reserved              : {0},
+      .get_number_of_cameras = HAL_getNumberOfCameras,
+      .get_camera_info       = HAL_getCameraInfo,
+      .set_callbacks         = HAL_set_callbacks,
+      .get_vendor_tag_ops    = HAL_get_vendor_tag_ops,
+      .open_legacy           = NULL,
+      .set_torch_mode        = HAL_set_torch_mode,
+      .init                  = HAL_init,
+      .reserved              = {0},
     };
 }
 

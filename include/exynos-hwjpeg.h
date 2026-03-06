@@ -84,6 +84,7 @@ protected:
     CHWJpegBase(const char *path);
     virtual ~CHWJpegBase();
     int GetDeviceFD() { return m_iFD; }
+    bool Reopen(const char *path);
     void SetDeviceCapabilities(unsigned int cap) { m_uiDeviceCaps = cap; }
     unsigned int GetAuxFlags() { return m_uiAuxFlags; }
 public:
@@ -531,6 +532,7 @@ class CHWJpegV4L2Compressor : public CHWJpegCompressor, private CHWJpegFlagManag
     unsigned int m_uiHWDelay;
 
     v4l2_format m_v4l2Format; // v4l2 format for the source image
+    __u32 m_v4l2JpegFormat;   // v4l2 format for the compressed JPEG stream
     v4l2_buffer m_v4l2SrcBuffer; // v4l2 source buffer
     v4l2_plane m_v4l2SrcPlanes[6];
     v4l2_buffer m_v4l2DstBuffer;

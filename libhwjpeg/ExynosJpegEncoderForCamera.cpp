@@ -344,6 +344,24 @@ int ExynosJpegEncoderForCamera::encode(int *size, exif_attribute_t *exifInfo,
     if (!ProcessExif(jpeg_base, m_nStreamSize, exifInfo, debugInfo))
         return -1;
 
+    /* DIAGNOSTIC: Dump the APP11 region right after ProcessExif to verify
+     * WriteAPP11 wrote the correct bytes.  We dump 8 bytes starting 4 bytes
+     * before mainbase (the expected location of the APP11 marker). */
+    {
+        char *mb = m_pAppWriter->GetMainStreamBase();
+        size_t app11sz = m_pAppWriter->GetApp11Size();
+        if (app11sz > 0 && mb >= m_pStreamBase + app11sz) {
+            char *app11 = mb + JPEG_MARKER_SIZE - (ssize_t)app11sz;
+            ALOGD("POST-EXIF APP11 region (off=%zd, app11sz=%zu): "
+                  "%02X %02X %02X %02X  %02X %02X %02X %02X",
+                  PTR_DIFF(m_pStreamBase, app11), app11sz,
+                  (uint8_t)app11[0], (uint8_t)app11[1],
+                  (uint8_t)app11[2], (uint8_t)app11[3],
+                  (uint8_t)app11[4], (uint8_t)app11[5],
+                  (uint8_t)app11[6], (uint8_t)app11[7]);
+        } 
+    }
+
     int buffsize = static_cast<int>(m_nStreamSize - PTR_DIFF(m_pStreamBase, m_pAppWriter->GetMainStreamBase()));
     if (setOutBuf(m_pAppWriter->GetMainStreamBase(),buffsize) < 0) {
         ALOGE("Failed to configure stream buffer : addr %p, streamSize %d",
@@ -423,6 +441,12 @@ ssize_t ExynosJpegEncoderForCamera::FinishCompression(size_t mainlen, size_t thu
     size_t max_streamsize = m_nStreamSize;
     char *mainbase = m_pAppWriter->GetMainStreamBase();
     char *thumbbase = m_pAppWriter->GetThumbStreamBase();
+    /*
+     * Track how far the main JPEG payload was shifted by the !IsThumbSpaceReserved()
+     * memmove.  When that memmove fires, the content at mainbase[] moves to
+     * mainbase + thumblen, so our post-processing must use (mainbase + main_shift).
+     */
+    size_t main_shift = 0;
 
     m_nStreamSize = 0;
 
@@ -475,6 +499,9 @@ ssize_t ExynosJpegEncoderForCamera::FinishCompression(size_t mainlen, size_t thu
                     mainlen + PTR_DIFF(m_pAppWriter->GetApp1End(), m_pAppWriter->GetMainStreamBase()));
             m_pAppWriter->UpdateApp1Size(thumblen);
 
+            // Record the shift so post-processing patches the correct location.
+            main_shift = thumblen;
+
             // m_nAppLength has the value of appwriter.GetExactAPPSize()
             // Therefore m_nStreamSize should be initialized with thumbnail stream length;
         }
@@ -493,6 +520,222 @@ ssize_t ExynosJpegEncoderForCamera::FinishCompression(size_t mainlen, size_t thu
         thumblen = 0;
     }
 
+    /*
+     * JPEG stream post-processing: must run AFTER the thumbnail memmove so
+     * that the patches land at the final location visible to ExifInterface.
+     *
+     * JPEG buffer layout after all APP/thumb writes:
+     *   [SOI][APP1][thumb(or gap)][APP11 header][mainbase[0..1]][mainbase[2..]= HW JPEG]
+     *
+     * If !IsThumbSpaceReserved() the memmove above shifted everything from
+     * App1End forward by thumblen bytes.  m_pMainBase is a cached pointer that
+     * was NOT updated, so the actual start of the HW-JPEG payload is at
+     *   mainbase + thumblen_shifted
+     * where thumblen_shifted = thumblen if the memmove ran, else 0.
+     *
+     * We use the fact that when the memmove DID run, thumblen > 0 and
+     * !IsThumbSpaceReserved() was true at execution time (we track it with
+     * the local 'main_shift' variable set inside the thumbbase block).
+     */
+    {
+        char *patch_base = mainbase + main_shift;
+
+        /*
+         * Step 1: Remove HW alignment bytes at patch_base[2].
+         *
+         * mainbase[0..1] are inside APP11's declared length field and are
+         * invisible to ExifInterface.  ExifInterface starts reading at [2].
+         * The HW emits 0x01 alignment fill bytes before the first real
+         * 0xFF marker.  Compact them out.
+         */
+        {
+            size_t hw_start = 2;
+            while (hw_start < mainlen && (uint8_t)patch_base[hw_start] != 0xFF)
+                hw_start++;
+
+            if (hw_start > 2) {
+                size_t skip = hw_start - 2;
+                ALOGD("Removing %zu HW JPEG alignment bytes (fill=0x%02X) at mainbase+2",
+                      skip, (uint8_t)patch_base[2]);
+                memmove(patch_base + 2, patch_base + hw_start, mainlen - hw_start);
+                mainlen -= skip;
+            }
+        }
+
+        /*
+         * Step 2: Insert DQT tables at patch_base[2] if missing.
+         *
+         * The Samsung JPEG HX hardware omits DQT markers.  libjpeg and
+         * ExifInterface need them before SOF0.  We insert luma + chroma
+         * tables computed from the same scale formula as the kernel driver.
+         */
+        {
+            static const uint8_t s_luma_base[64] = {
+                16, 11, 10, 16, 24, 40, 51, 61,
+                12, 12, 14, 19, 26, 58, 60, 55,
+                14, 13, 16, 24, 40, 57, 69, 56,
+                14, 17, 22, 29, 51, 87, 80, 62,
+                18, 22, 37, 56, 68,109,103, 77,
+                24, 35, 55, 64, 81,104,113, 92,
+                49, 64, 78, 87,103,121,120,101,
+                72, 92, 95, 98,112,100,103, 99
+            };
+            static const uint8_t s_chroma_base[64] = {
+                17, 18, 24, 47, 99, 99, 99, 99,
+                18, 21, 26, 66, 99, 99, 99, 99,
+                24, 26, 56, 99, 99, 99, 99, 99,
+                47, 66, 99, 99, 99, 99, 99, 99,
+                99, 99, 99, 99, 99, 99, 99, 99,
+                99, 99, 99, 99, 99, 99, 99, 99,
+                99, 99, 99, 99, 99, 99, 99, 99,
+                99, 99, 99, 99, 99, 99, 99, 99
+            };
+            static const uint8_t s_zigzag[64] = {
+                 0,  1,  8, 16,  9,  2,  3, 10,
+                17, 24, 32, 25, 18, 11,  4,  5,
+                12, 19, 26, 33, 40, 48, 41, 34,
+                27, 20, 13,  6,  7, 14, 21, 28,
+                35, 42, 49, 56, 57, 50, 43, 36,
+                29, 22, 15, 23, 30, 37, 44, 51,
+                58, 59, 52, 45, 38, 31, 39, 46,
+                53, 60, 61, 54, 47, 55, 62, 63
+            };
+
+            bool has_dqt = false;
+            {
+                size_t pos = 2;
+                while (pos + 3 < mainlen) {
+                    if ((uint8_t)patch_base[pos] != 0xFF) { pos++; continue; }
+                    uint8_t m = (uint8_t)patch_base[pos + 1];
+                    if (m == 0xDB) { has_dqt = true; break; }
+                    if (m == 0xC0 || m == 0xC2) { break; }
+                    if (pos + 3 < mainlen) {
+                        uint16_t seglen = ((uint8_t)patch_base[pos + 2] << 8) |
+                                          (uint8_t)patch_base[pos + 3];
+                        if (seglen < 2) break;
+                        pos += 2 + seglen;
+                    } else break;
+                }
+            }
+
+            if (!has_dqt) {
+                const size_t DQT_ONE  = 69;
+                const size_t DQT_BOTH = DQT_ONE * 2;
+                /* Safety: ensure DQT insertion won't overflow the stream buffer */
+                if (PTR_TO_ULONG(patch_base + mainlen + DQT_BOTH) >
+                        PTR_TO_ULONG(m_pStreamBase + max_streamsize)) {
+                    ALOGE("No room for DQT insertion (mainlen=%zu, shift=%zu, bufsize=%zu); skipping",
+                          mainlen, main_shift, max_streamsize);
+                } else {
+                int qf = m_nQFactor;
+                if (qf <= 0) qf = 96;
+                unsigned int scale = (qf < 50) ? (5000u / (unsigned)qf)
+                                               : (200u - (unsigned)(qf * 2));
+                auto getq = [](uint8_t base, unsigned int s) -> uint8_t {
+                    uint32_t v = ((uint32_t)base * s + 50) / 100;
+                    v &= 0xFF;
+                    if (v < 1)   v = 1;
+                    if (v > 255) v = 255;
+                    return (uint8_t)v;
+                };
+                uint8_t luma_dqt[64], chroma_dqt[64];
+                for (int i = 0; i < 64; i++) {
+                    luma_dqt[i]   = getq(s_luma_base[s_zigzag[i]],   scale);
+                    chroma_dqt[i] = getq(s_chroma_base[s_zigzag[i]], scale);
+                }
+                memmove(patch_base + 2 + DQT_BOTH, patch_base + 2, mainlen - 2);
+                mainlen += DQT_BOTH;
+                char *p = patch_base + 2;
+                p[0] = (char)0xFF;  p[1] = (char)0xDB;
+                p[2] = 0x00;        p[3] = 0x43;
+                p[4] = 0x00;
+                for (int i = 0; i < 64; i++) p[5 + i] = (char)luma_dqt[i];
+                p += DQT_ONE;
+                p[0] = (char)0xFF;  p[1] = (char)0xDB;
+                p[2] = 0x00;        p[3] = 0x43;
+                p[4] = 0x01;
+                for (int i = 0; i < 64; i++) p[5 + i] = (char)chroma_dqt[i];
+                ALOGD("Inserted DQT tables (quality=%d, scale=%u, shift=%zu) into main JPEG",
+                      qf, scale, main_shift);
+                } /* DQT room check */
+            }
+        }
+
+        /* Step 3: Diagnostic dump — log what ExifInterface will see at patch_base[2] */
+        {
+            const size_t DUMP_LEN = 32;
+            size_t avail = (mainlen > 2 + DUMP_LEN) ? DUMP_LEN : (mainlen > 2 ? mainlen - 2 : 0);
+            if (avail >= 2) {
+                ALOGD("JPEG at mainbase[2]+shift=%zu: "
+                      "%02X %02X %02X %02X %02X %02X %02X %02X "
+                      "%02X %02X %02X %02X %02X %02X %02X %02X",
+                      main_shift,
+                      avail >  0 ? (uint8_t)patch_base[2]  : 0,
+                      avail >  1 ? (uint8_t)patch_base[3]  : 0,
+                      avail >  2 ? (uint8_t)patch_base[4]  : 0,
+                      avail >  3 ? (uint8_t)patch_base[5]  : 0,
+                      avail >  4 ? (uint8_t)patch_base[6]  : 0,
+                      avail >  5 ? (uint8_t)patch_base[7]  : 0,
+                      avail >  6 ? (uint8_t)patch_base[8]  : 0,
+                      avail >  7 ? (uint8_t)patch_base[9]  : 0,
+                      avail >  8 ? (uint8_t)patch_base[10] : 0,
+                      avail >  9 ? (uint8_t)patch_base[11] : 0,
+                      avail > 10 ? (uint8_t)patch_base[12] : 0,
+                      avail > 11 ? (uint8_t)patch_base[13] : 0,
+                      avail > 12 ? (uint8_t)patch_base[14] : 0,
+                      avail > 13 ? (uint8_t)patch_base[15] : 0,
+                      avail > 14 ? (uint8_t)patch_base[16] : 0,
+                      avail > 15 ? (uint8_t)patch_base[17] : 0);
+            }
+        }
+
+        /* Step 4: Re-stamp the APP11 marker and length field.
+         *
+         * The HW JPEG encoder or DMA may overwrite a few bytes immediately
+         * before mainbase.  Those bytes are part of the APP11 segment that
+         * AppMarkerWriter placed to bridge the alignment gap between APPx
+         * data and the HW stream base.  If the marker bytes (FF EB) are
+         * corrupted, ExifInterface's saveJpegAttributes() will throw
+         * "Invalid marker" because it encounters a non-0xFF byte where it
+         * expects a marker prefix.
+         *
+         * Re-writing the 4-byte header (marker + length) after all
+         * post-processing restores the segment so the JPEG stays valid.
+         */
+        {
+            size_t app11sz = m_pAppWriter->GetApp11Size();
+            if (app11sz >= JPEG_MARKER_SIZE + JPEG_SEGMENT_LENFIELD_SIZE) {
+                /* APP11 marker position relative to the (possibly shifted) mainbase.
+                 * patch_base          = mainbase + main_shift
+                 * patch_base + 2      = app11end + main_shift  (= first byte after APP11)
+                 * app11end - app11sz   = appXend               (= APP11 marker start)
+                 * patch_base + 2 - app11sz = appXend + main_shift (shifted location)
+                 */
+                char *app11pos = patch_base + JPEG_MARKER_SIZE - (ssize_t)app11sz;
+                uint16_t app11len = (uint16_t)(app11sz - JPEG_MARKER_SIZE);
+
+                ALOGD("PRE-RESTAMP APP11 at off=%zd (sz=%zu): "
+                      "%02X %02X %02X %02X  %02X %02X",
+                      PTR_DIFF(m_pStreamBase, app11pos), app11sz,
+                      (uint8_t)app11pos[0], (uint8_t)app11pos[1],
+                      (uint8_t)app11pos[2], (uint8_t)app11pos[3],
+                      (uint8_t)app11pos[4], (uint8_t)app11pos[5]);
+
+                app11pos[0] = (char)0xFF;
+                app11pos[1] = (char)0xEB;
+                app11pos[2] = (char)((app11len >> 8) & 0xFF);
+                app11pos[3] = (char)(app11len & 0xFF);
+                /* Zero the body bytes (the dummy area = mainbase[0..1]) */
+                for (size_t i = JPEG_MARKER_SIZE + JPEG_SEGMENT_LENFIELD_SIZE; i < app11sz; i++)
+                    app11pos[i] = 0;
+
+                ALOGD("Re-stamped APP11 at off=%zd: FF EB %02X %02X (len=%u)",
+                      PTR_DIFF(m_pStreamBase, app11pos),
+                      (uint8_t)app11pos[2], (uint8_t)app11pos[3], app11len);
+            }
+        }
+    }
+
     m_nStreamSize += m_pAppWriter->CalculateAPPSize(thumblen) + mainlen;
 
     /*
@@ -506,6 +749,99 @@ ssize_t ExynosJpegEncoderForCamera::FinishCompression(size_t mainlen, size_t thu
 
     m_pStreamBase[0] = 0xFF;
     m_pStreamBase[1] = 0xD8;
+
+    /* ------------------------------------------------------------------
+     * DIAGNOSTIC: Walk the full JPEG stream the same way ExifInterface's
+     * saveJpegAttributes() does, so we can see exactly which marker
+     * (if any) would cause "Invalid marker".
+     * ------------------------------------------------------------------ */
+    {
+        size_t streamlen = m_nStreamSize;
+        char *streambase = m_pStreamBase;
+        size_t pos = 0;
+        int limit = 48;  /* cap to avoid logspam */
+
+        ALOGD("=== JPEG stream walk (streamlen=%zu) ===", streamlen);
+
+        /* ExifInterface checks SOI first */
+        if (pos + 1 < streamlen) {
+            uint8_t b0 = (uint8_t)streambase[pos];
+            uint8_t b1 = (uint8_t)streambase[pos + 1];
+            if (b0 != 0xFF)
+                ALOGD("  pos=%zu: EXPECTED SOI marker 0xFF, got 0x%02X *** FAIL ***", pos, b0);
+            else if (b1 != 0xD8)
+                ALOGD("  pos=%zu: EXPECTED SOI 0xD8, got 0x%02X *** FAIL ***", pos, b1);
+            else
+                ALOGD("  pos=%zu: SOI ok", pos);
+            pos += 2;
+        }
+
+        /* Walk rest of stream (ExifInterface writes new APP1 then loops over remaining) */
+        while (pos + 1 < streamlen && limit-- > 0) {
+            uint8_t b0 = (uint8_t)streambase[pos];
+            if (b0 != 0xFF) {
+                ALOGD("  pos=%zu: *** NON-MARKER 0x%02X (ExifInterface throws Invalid marker) ***",
+                      pos, b0);
+                break;
+            }
+            uint8_t b1 = (uint8_t)streambase[pos + 1];
+            if (b1 == 0xD8) {   /* SOI (should not appear mid-stream) */
+                ALOGD("  pos=%zu: marker=SOI (0xD8) - unexpected mid-stream", pos);
+                pos += 2;
+                continue;
+            }
+            if (b1 == 0xD9) {  /* EOI */
+                ALOGD("  pos=%zu: marker=EOI (0xD9)", pos);
+                pos += 2;
+                break;
+            }
+            if (b1 == 0xDA) {  /* SOS - ExifInterface copies rest and returns */
+                ALOGD("  pos=%zu: marker=SOS (0xDA) - remaining=%zu bytes OK",
+                      pos, streamlen - pos);
+                break;
+            }
+            if (b1 >= 0xD0 && b1 <= 0xD7) {  /* RST0-RST7: no length field */
+                ALOGD("  pos=%zu: marker=RST%d (no length) - unexpected before SOS", pos, b1-0xD0);
+                pos += 2;
+                continue;
+            }
+            /* All other markers: must have 2-byte length */
+            if (pos + 3 >= streamlen) {
+                ALOGD("  pos=%zu: marker=0x%02X but only %zu bytes remain (no length) *** FAIL ***",
+                      pos, b1, streamlen - pos);
+                break;
+            }
+            uint16_t seglen = (((uint8_t)streambase[pos + 2]) << 8) |
+                               ((uint8_t)streambase[pos + 3]);
+            if (seglen < 2) {
+                ALOGD("  pos=%zu: marker=0x%02X len=%u < 2 *** INVALID LENGTH ***",
+                      pos, b1, seglen);
+                break;
+            }
+            if (pos + 2 + seglen > streamlen) {
+                ALOGD("  pos=%zu: marker=0x%02X len=%u exceeds stream (%zu) *** TRUNCATED ***",
+                      pos, b1, seglen, streamlen);
+                /* Don't break - note and advance anyway for info */
+            }
+            /* If SOF0 or SOF2, extract and log the frame dimensions */
+            if ((b1 == 0xC0 || b1 == 0xC2) && seglen >= 7) {
+                uint16_t frame_h = (((uint8_t)streambase[pos + 5]) << 8) |
+                                    ((uint8_t)streambase[pos + 6]);
+                uint16_t frame_w = (((uint8_t)streambase[pos + 7]) << 8) |
+                                    ((uint8_t)streambase[pos + 8]);
+                ALOGD("  pos=%zu: marker=SOF%d len=%u -> frame %ux%u (body=%d bytes)",
+                      pos, (b1 == 0xC0) ? 0 : 2, seglen, frame_w, frame_h, (int)seglen - 2);
+            } else {
+                ALOGD("  pos=%zu: marker=0x%02X len=%u (body=%d bytes)",
+                      pos, b1, seglen, (int)seglen - 2);
+            }
+            pos += 2 + seglen;
+        }
+
+        if (limit <= 0)
+            ALOGD("  ... (walk truncated at 48 segments)");
+        ALOGD("=== end JPEG stream walk ===");
+    }
 
     return m_nStreamSize;
 }

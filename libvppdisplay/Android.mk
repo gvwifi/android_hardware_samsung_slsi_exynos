@@ -17,7 +17,10 @@ include $(CLEAR_VARS)
 
 LOCAL_PRELINK_MODULE := false
 LOCAL_SHARED_LIBRARIES := liblog libion libutils libcutils libexynosutils \
-	libexynosv4l2 libsync libhwcutils
+	libexynosv4l2 libsync libhwcutils libhardware
+
+
+LOCAL_HEADER_LIBRARIES += libhardware_headers gl_headers
 #ifeq ($(BOARD_USES_FIMC), true)
 #LOCAL_SHARED_LIBRARIES += libexynosfimc
 #else
@@ -30,7 +33,8 @@ ifeq ($(BOARD_USES_FB_PHY_LINEAR),true)
 endif
 
 LOCAL_C_INCLUDES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include \
+	$(addprefix $(TOP)/, $(TARGET_SPECIFIC_HEADER_PATH)) \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/include \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include \
 	$(LOCAL_PATH)/../include \
@@ -41,9 +45,6 @@ LOCAL_C_INCLUDES := \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libhwcmodule \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libhwcutilsmodule \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libdisplaymodule
-
-LOCAL_ADDITIONAL_DEPENDENCIES += \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr
 
 ifeq ($(BOARD_HDMI_INCAPABLE), true)
 	LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libhdmi_dummy
@@ -71,6 +72,7 @@ endif
 include $(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libdisplaymodule/Android.mk
 
 LOCAL_MODULE := libexynosdisplay
+LOCAL_VENDOR_MODULE := true
 
 include $(TOP)/hardware/samsung_slsi/exynos/BoardConfigCFlags.mk
 include $(BUILD_SHARED_LIBRARY)

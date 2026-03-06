@@ -130,6 +130,7 @@ ExynosCamera3::ExynosCamera3(int cameraId, camera_metadata_t **info):
     recordingEnabled = false;
     m_checkConfigStream = false;
     m_flushFlag = false;
+    m_flushInProgress = false;
     m_factoryStartFlag = false;
     m_flushWaitEnable = false;
     m_frameFactoryStartDone = false;
@@ -138,6 +139,7 @@ ExynosCamera3::ExynosCamera3(int cameraId, camera_metadata_t **info):
     m_isNeedRequestFrame = false;
     m_currentShot = new struct camera2_shot_ext;
     memset(m_currentShot, 0x00, sizeof(struct camera2_shot_ext));
+    m_currentShot->shot.magicNumber = SHOT_MAGIC_NUMBER;
     m_internalFrameDoneQ = new frame_queue_t(m_internalFrameThread);
     m_captureCount = 0;
 #ifdef MONITOR_LOG_SYNC
@@ -663,6 +665,16 @@ void ExynosCamera3::release()
     int ret = 0;
 //    m_mainFrameThread->requestExitAndWait();
 
+    if (m_captureThread != NULL)
+        m_captureThread->requestExitAndWait();
+
+    if (m_captureStreamThread != NULL) {
+        m_captureStreamThread->requestExit();
+        if (m_pipeCaptureFrameDoneQ != NULL)
+            m_pipeCaptureFrameDoneQ->release();
+        m_captureStreamThread->requestExitAndWait();
+    }
+
     m_releaseBuffers();
 
     if (m_fliteBufferMgr!= NULL) {
@@ -868,10 +880,10 @@ status_t ExynosCamera3::initilizeDevice(const camera3_callback_ops *callbackOps)
         }
     }
 
-    m_framefactoryCreateThread->run();
+    m_framefactoryCreateThread->run("ExynosThread");
     m_frameMgr->start();
 
-    m_startPictureBufferThread->run();
+    m_startPictureBufferThread->run("ExynosThread");
 
     /*
          * NOTICE: Join is to avoid dual scanario's problem.
@@ -897,6 +909,12 @@ status_t ExynosCamera3::releaseDevice(void)
     m_internalFrameThread->requestExitAndWait();
     m_mainThread->requestExitAndWait();
     m_selectBayerThread->requestExitAndWait();
+    m_captureThread->requestExitAndWait();
+
+    m_captureStreamThread->requestExit();
+    if (m_pipeCaptureFrameDoneQ != NULL)
+        m_pipeCaptureFrameDoneQ->release();
+    m_captureStreamThread->requestExitAndWait();
 
     if (m_shotDoneQ != NULL)
         m_shotDoneQ->release();
@@ -918,7 +936,8 @@ status_t ExynosCamera3::releaseDevice(void)
         }
     }
     m_reprocessingDoneQ->release();
-    m_pipeCaptureFrameDoneQ->release();
+    if (m_pipeCaptureFrameDoneQ != NULL)
+        m_pipeCaptureFrameDoneQ->release();
     m_duplicateBufferDoneQ->release();
 
     /* internal frame */
@@ -1004,7 +1023,7 @@ status_t ExynosCamera3::configureStreams(camera3_stream_configuration *stream_li
 
     /* start allocation of internal buffers */
     if (m_checkConfigStream == false) {
-        m_setBuffersThread->run(PRIORITY_DEFAULT);
+        m_setBuffersThread->run("ExynosThread", PRIORITY_DEFAULT);
     }
 
     ret = m_streamManager->setConfig(m_exynosconfig);
@@ -1083,7 +1102,7 @@ status_t ExynosCamera3::configureStreams(camera3_stream_configuration *stream_li
                 CLOGE("ERR(%s[%d]):Failed to releaseBuffers. ret %d",
                         __FUNCTION__, __LINE__, ret);
 
-            m_setBuffersThread->run(PRIORITY_DEFAULT);
+            m_setBuffersThread->run("ExynosThread", PRIORITY_DEFAULT);
         }
     }
 
@@ -1210,6 +1229,17 @@ status_t ExynosCamera3::configureStreams(camera3_stream_configuration *stream_li
                     return ret;
                 }
 
+                /*
+                 * HAL3 preview stream must update preview ratio state as well as YUV port size.
+                 * checkYuvSize() alone does not refresh preview ratio/crop bookkeeping.
+                 */
+                ret = m_parameters->checkPreviewSize(width, height);
+                if (ret != NO_ERROR) {
+                    CLOGE("ERR(%s[%d]):Failed to checkPreviewSize for PREVIEW stream. size %dx%d",
+                            __FUNCTION__, __LINE__, width, height);
+                    return ret;
+                }
+
                 ret = m_parameters->checkYuvSize(width, height, outputPortId);
                 if (ret != NO_ERROR) {
                     CLOGE("ERR(%s[%d]):Failed to checkYuvSize for PREVIEW stream. size %dx%d outputPortId %d",
@@ -1322,7 +1352,47 @@ status_t ExynosCamera3::configureStreams(camera3_stream_configuration *stream_li
                 }
 
                 planeCount = streamPlaneCount;
-                planeSize[0] = width * height * 2;
+                /*
+                 * The Android Camera3Device.cpp scales the JPEG buffer size for
+                 * non-maxPicture resolutions using the same formula that
+                 * m_pushJpegResult uses to locate the blob header:
+                 *
+                 *   jpegBufSize = sf * (maxBuf - kMin) + kMin
+                 *
+                 * where sf = (w*h)/(maxW*maxH), maxBuf = maxW*maxH*2,
+                 *       kMin = 256*1024 + sizeof(camera3_jpeg_blob_t).
+                 *
+                 * If we just allocate width*height*2 here, the gralloc buffer
+                 * will be SMALLER than the scaled service buffer size, causing
+                 * m_pushJpegResult to write the blob header out-of-bounds.
+                 * ExifInterface then reads a corrupt marker and throws
+                 * "Invalid marker" / "Failed to update Exif data".
+                 *
+                 * Fix: compute the same scaled size here and use the larger
+                 * of the two as the allocation size.
+                 */
+                {
+                    int maxPicW = 0, maxPicH = 0;
+                    m_parameters->getMaxPictureSize(&maxPicW, &maxPicH);
+                    const ssize_t kMinJpegBufSize = (ssize_t)(256 * 1024) +
+                                                    (ssize_t)sizeof(camera3_jpeg_blob_t);
+                    const ssize_t maxJpegBufSize = (ssize_t)maxPicW * (ssize_t)maxPicH * 2;
+                    ssize_t scaledSize = maxJpegBufSize;
+                    if (maxPicW > 0 && maxPicH > 0 &&
+                        !(width == maxPicW && height == maxPicH)) {
+                        float sf = ((float)(width * height)) /
+                                   ((float)(maxPicW * maxPicH));
+                        scaledSize = (ssize_t)(sf * (float)(maxJpegBufSize - kMinJpegBufSize))
+                                     + kMinJpegBufSize;
+                        if (scaledSize > maxJpegBufSize) scaledSize = maxJpegBufSize;
+                        if (scaledSize < kMinJpegBufSize) scaledSize = kMinJpegBufSize;
+                        scaledSize = (scaledSize + 1) & ~(ssize_t)1;
+                    }
+                    ssize_t rawSize = (ssize_t)width * (ssize_t)height * 2;
+                    planeSize[0] = (int)(scaledSize > rawSize ? scaledSize : rawSize);
+                    CLOGD2("JPEG plane size: raw=%zd scaled=%zd chosen=%d (stream %dx%d maxPic %dx%d)",
+                           rawSize, scaledSize, planeSize[0], width, height, maxPicW, maxPicH);
+                }
 
                 CLOGD2("planeCount(%d), planeSize[0](%d), bytesPerLine[0](%d)",
                     streamPlaneCount, planeSize[0], bytesPerLine[0]);
@@ -1498,21 +1568,26 @@ status_t ExynosCamera3::processCaptureRequest(camera3_capture_request *request)
     }
 
     /* 8. Process initial requests for preparing the stream */
-    if (request->frame_number == 0 || m_flushFlag == true || isRestarted == true) {
+    if (request->frame_number == 0
+        || (m_flushFlag == true && m_flushInProgress == false)
+        || isRestarted == true) {
         isRestarted = false;
         m_flushFlag = false;
         m_prepareFliteCnt = m_exynosconfig->current->pipeInfo.prepare[PIPE_FLITE];
         m_factoryStartFlag = true;
 
-        ALOGV("DEBUG(%s[%d]):Start FrameFactory requestKey(%d) m_flushFlag(%d/%d)",
-                __FUNCTION__, __LINE__, request->frame_number, isRestarted, m_flushFlag);
+        ALOGV("DEBUG(%s[%d]):Start FrameFactory requestKey(%d) m_flushFlag(%d/%d) flushInProgress(%d)",
+                __FUNCTION__, __LINE__, request->frame_number, isRestarted, m_flushFlag, m_flushInProgress);
         m_frameFactoryStartDone = false;
-        m_frameFactoryStartThread->run();
+        m_frameFactoryStartThread->run("ExynosThread");
 
         if (m_parameters->isReprocessing() == true &&
             m_flagStartReprocessingFrameFactory == false) {
-            m_frameFactoryStartThread->join();
-            m_reprocessingFrameFactoryStartThread->run();
+            ExynosCamera3FrameFactory *reprocessingFactory = m_frameFactory[FRAME_FACTORY_TYPE_REPROCESSING];
+            if (reprocessingFactory != NULL && reprocessingFactory->isCreated() == true) {
+                m_frameFactoryStartThread->join();
+                m_reprocessingFrameFactoryStartThread->run("ExynosThread");
+            }
         }
     }
 
@@ -1591,15 +1666,16 @@ status_t ExynosCamera3::flush()
     List<int>::iterator outputStreamIdIter;
 
     int streamId = 0;
+    bool skipRequestDrain = false;
 
     Mutex::Autolock l(m_resultLock);
-    CLOGD2("IN+++", __FUNCTION__, __LINE__);
+    CLOGD2("IN+++");
     CLOGV2("ProcessListCount(%d)", list->size());
+    m_flushInProgress = true;
 
-    if (m_flushWaitEnable == false) {
-        CLOGD2("No need to wait & flush");
-        goto func_exit;
-    }
+    skipRequestDrain = (m_flushWaitEnable == false);
+    if (skipRequestDrain == true)
+        CLOGD2("flush called before request loop enabled. skip request-drain only.");
 
     /* Wait for finishing frameFactoryStartThread */
     m_frameFactoryStartThread->requestExitAndWait();
@@ -1611,8 +1687,13 @@ status_t ExynosCamera3::flush()
         m_sccCaptureSelector->wakeselectDynamicFrames();
     m_captureThread->requestExitAndWait();
 
+    m_captureStreamThread->requestExit();
+    if (m_pipeCaptureFrameDoneQ != NULL)
+        m_pipeCaptureFrameDoneQ->release();
+    m_captureStreamThread->requestExitAndWait();
+
     /* Create frame for the waiting request */
-    while (m_requestWaitingList.size() > 0) {
+    while (skipRequestDrain == false && m_requestWaitingList.size() > 0) {
         requestInfoR = m_requestWaitingList.begin();
         requestInfo = *requestInfoR;
         request = requestInfo->request;
@@ -1656,6 +1737,15 @@ status_t ExynosCamera3::flush()
     m_previewStreamVRAThread->requestExitAndWait();
     m_previewStream3AAThread->requestExitAndWait();
     m_previewStreamBayerThread->requestExitAndWait();
+
+    /*
+     * Internal frames can still be queued while flush is tearing down. Stop and
+     * clear this queue before releasing frames from m_processList to avoid
+     * accessing already-destroyed frame mutexes.
+     */
+    if (m_internalFrameDoneQ != NULL)
+        m_internalFrameDoneQ->release();
+    m_internalFrameThread->requestExitAndWait();
 
     /* Check queued requests from camera service */
     CLOGV2("ProcessListCount(%d)", list->size());
@@ -1738,7 +1828,7 @@ status_t ExynosCamera3::flush()
                     if (stream == NULL) {
                         CLOGE2("stream is NULL");
                         ret = INVALID_OPERATION;
-                        return ret;
+                        goto func_exit;
                     }
 
                     stream->getID(&streamId);
@@ -1746,7 +1836,7 @@ status_t ExynosCamera3::flush()
                     ret = stream->getStream(&streamBuffer.stream);
                     if (ret < 0) {
                         CLOGE2("getStream is failed, from exynoscamerastream. Id error:HAL_STREAM_ID_PREVIEW");
-                        return ret;
+                        goto func_exit;
                     }
 
                     requestIndex = -1;
@@ -1759,7 +1849,7 @@ status_t ExynosCamera3::flush()
                     ret = bufferMgr->getHandleByIndex(&streamBuffer.buffer, buffer.index);
                     if (ret != OK) {
                         CLOGE2("Buffer index error(%d)!!", buffer.index);
-                        return ret;
+                        goto func_exit;
                     }
 
                     /* handle stream buffers */
@@ -1812,6 +1902,7 @@ status_t ExynosCamera3::flush()
         ret = m_putBuffers(m_ispBufferMgr, bufIndex);
 
 func_exit:
+    m_flushInProgress = false;
     CLOGD2("-OUT-");
     return ret;
 }
@@ -1940,6 +2031,7 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
     bool zslStreamFlag = false;
     bool needDynamicBayer = false;
     bool usePureBayer = false;
+    bool hasCapturePathRequest = false;
     uint32_t frameCount = 0;
     int32_t reprocessingBayerMode = m_parameters->getReprocessingBayerMode();
 
@@ -1949,13 +2041,15 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
     frameCount = request->getFrameCount();
     requestKey = request->getKey();
 
+    /* Non-OTF path always requires FLITE->3AA handoff for preview. */
+    const bool needsBayerPipe = (m_parameters->isFlite3aaOtf() == false);
     /* Initialize the request flags in framefactory */
-    targetfactory->setRequestFLITE(false);
+    targetfactory->setRequestFLITE(needsBayerPipe);
     targetfactory->setRequest3AC(false);
     targetfactory->setRequestSCC(false);
     targetfactory->setRequestSCP(false);
 
-    m_flagBayerRequest = false;
+    m_flagBayerRequest = needsBayerPipe;
 
     /* To decide the dynamic bayer request flag for JPEG capture */
     switch (reprocessingBayerMode) {
@@ -1969,6 +2063,7 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
         break;
     case REPROCESSING_BAYER_MODE_DIRTY_ALWAYS_ON :
         targetfactory->setRequest(PIPE_3AC, true);
+        hasCapturePathRequest = true;
         needDynamicBayer = false;
         usePureBayer = false;
         break;
@@ -2003,17 +2098,21 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
             CLOGD2("request(%d) outputBuffer-Index(%zu) buffer-StreamType(HAL_STREAM_ID_ZSL)", request->getKey(), i);
             if (usePureBayer == true)
                 targetfactory->setRequest(PIPE_FLITE, true);
-            else
+            else {
                 targetfactory->setRequest(PIPE_3AC, true);
+                hasCapturePathRequest = true;
+            }
             zslStreamFlag = true;
 
             break;
         case HAL_STREAM_ID_VIDEO:
             recordingEnabled = true;
+            [[fallthrough]];
         case HAL_STREAM_ID_PREVIEW:
         case HAL_STREAM_ID_CALLBACK:
             CLOGV2("request(%d) outputBuffer-Index(%zu) buffer-StreamType(%d) ", request->getKey(), i, id);
             targetfactory->setRequestSCP(true);
+            hasCapturePathRequest = true;
 
             break;
         case HAL_STREAM_ID_JPEG:
@@ -2021,11 +2120,14 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
             captureFlag = true;
             if (m_parameters->isReprocessing() == false) {
                 targetfactory->setRequest(PIPE_3AC, true);
+                hasCapturePathRequest = true;
             } else if (needDynamicBayer == true) {
                 if(m_parameters->getUsePureBayerReprocessing() == true)
                     targetfactory->setRequest(PIPE_FLITE, true);
-                else
+                else {
                     targetfactory->setRequest(PIPE_3AC, true);
+                    hasCapturePathRequest = true;
+                }
             }
 
             break;
@@ -2033,6 +2135,15 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
             CLOGE2("Invalid stream ID %d", id);
             break;
         }
+    }
+
+    if (hasCapturePathRequest == false
+        && rawStreamFlag == false
+        && zslStreamFlag == false) {
+        CLOGD2("No preview/capture path requested. force SCP for frameCount(%d) requestKey(%d)",
+                frameCount, requestKey);
+        targetfactory->setRequestSCP(true);
+        hasCapturePathRequest = true;
     }
 
     if (m_currentShot == NULL) {
@@ -2107,35 +2218,72 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
                             frameCount, buffer.index);
                 } else {
                     CLOGD2("PushFrametoPipe PIPE_FLITE framecount(%d)", frameCount);
-                    targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[bayerPipeId], bayerPipeId);
-                    targetfactory->pushFrameToPipe(&newFrame, bayerPipeId);
+                    ret = targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[bayerPipeId], bayerPipeId);
+                    if (ret != NO_ERROR) {
+                        CLOGE2("Failed to setOutputFrameQToPipe on bayer pipe. pipeId(%d) ret(%d)",
+                                bayerPipeId, ret);
+                        goto CLEAN;
+                    }
+
+                    ret = targetfactory->pushFrameToPipe(&newFrame, bayerPipeId);
+                    if (ret != NO_ERROR) {
+                        CLOGE2("Failed to pushFrameToPipe on bayer pipe. pipeId(%d) ret(%d)",
+                                bayerPipeId, ret);
+                        goto CLEAN;
+                    }
                 }
             }
         }
 
         m_setupEntity(PIPE_3AA, newFrame);
-        if (m_parameters->isMcscVraOtf() == true) {
-            targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+        if (targetfactory->isMcscVraOtf() == true) {
+            ret = targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+            if (ret != NO_ERROR) {
+                CLOGE2("Failed to setOutputFrameQToPipe on 3AA. ret(%d)", ret);
+                goto CLEAN;
+            }
         } else {
-            targetfactory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
-            targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+            ret = targetfactory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+            if (ret != NO_ERROR) {
+                CLOGE2("Failed to setFrameDoneQToPipe on 3AA. ret(%d)", ret);
+                goto CLEAN;
+            }
+
+            ret = targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+            if (ret != NO_ERROR) {
+                CLOGE2("Failed to setOutputFrameQToPipe on VRA. ret(%d)", ret);
+                goto CLEAN;
+            }
         }
-        targetfactory->pushFrameToPipe(&newFrame, PIPE_3AA);
-    } else { /* TODO: Implement M2M Path */
-        m_setupEntity(PIPE_FLITE_FRONT, newFrame);
-        targetfactory->pushFrameToPipe(&newFrame, PIPE_FLITE_FRONT);
 
-        m_setupEntity(PIPE_3AA_FRONT, newFrame);
-        m_setupEntity(PIPE_ISP_FRONT, newFrame);
-        targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[INDEX(PIPE_ISP_FRONT)], PIPE_ISP_FRONT);
+        ret = targetfactory->pushFrameToPipe(&newFrame, PIPE_3AA);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to pushFrameToPipe on 3AA. ret(%d)", ret);
+            goto CLEAN;
+        }
+    } else {
+        int bayerPipeId = m_getBayerPipeId();
 
-        m_setupEntity(PIPE_SCC_FRONT, newFrame);
-        targetfactory->pushFrameToPipe(&newFrame, PIPE_SCC_FRONT);
-        targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[INDEX(PIPE_SCC_FRONT)], PIPE_SCC_FRONT);
+        ret = m_setupEntity(bayerPipeId, newFrame);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setupEntity on bayer pipe. pipeId(%d) framecount(%d) ret(%d)",
+                    bayerPipeId, frameCount, ret);
+            goto CLEAN;
+        }
 
-        m_setupEntity(PIPE_SCP_FRONT, newFrame);
-        targetfactory->pushFrameToPipe(&newFrame, PIPE_SCP_FRONT);
-        targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[INDEX(PIPE_SCP_FRONT)], PIPE_SCP_FRONT);
+        ret = targetfactory->setOutputFrameQToPipe(m_pipeFrameDoneQ[bayerPipeId], bayerPipeId);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setOutputFrameQToPipe on bayer pipe. pipeId(%d) ret(%d)",
+                    bayerPipeId, ret);
+            goto CLEAN;
+        }
+
+        ret = targetfactory->pushFrameToPipe(&newFrame, bayerPipeId);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to pushFrameToPipe on bayer pipe. pipeId(%d) ret(%d)",
+                    bayerPipeId, ret);
+            goto CLEAN;
+        }
     }
 
     if (captureFlag == true
@@ -2146,10 +2294,12 @@ status_t ExynosCamera3::m_previewframeHandler(ExynosCameraRequest *request, Exyn
         m_captureQ->pushProcessQ(&newFrame);
     }
 
-    if (m_flagBayerRequest == true && m_frameFactoryStartDone == true) {
+    if (m_parameters->isFlite3aaOtf() == true
+        && m_flagBayerRequest == true
+        && m_frameFactoryStartDone == true) {
         /* HAL 3.2 on 8MP Full concept is dynamic bayer */
         if (targetfactory->checkPipeThreadRunning(m_getBayerPipeId()) == false) {
-            m_previewStreamBayerThread->run(PRIORITY_DEFAULT);
+            m_previewStreamBayerThread->run("ExynosThread", PRIORITY_DEFAULT);
             targetfactory->startThread(m_getBayerPipeId());
         }
         targetfactory->setRequestFLITE(false);
@@ -2307,7 +2457,7 @@ status_t ExynosCamera3::m_captureframeHandler(ExynosCameraRequest *request, Exyn
 
     if(m_selectBayerThread != NULL
        && m_selectBayerThread->isRunning() == false) {
-        m_selectBayerThread->run();
+        m_selectBayerThread->run("ExynosThread");
         CLOGI2("Initiate selectBayerThread (%d)", m_selectBayerThread->getTid());
     }
 
@@ -2414,6 +2564,26 @@ status_t ExynosCamera3::m_createInternalFrameFunc(void)
         break;
     }
 
+    /*
+     * Non-OTF preview path must keep FLITE requested for bootstrap internal frames.
+     * Otherwise FLITE can start with an empty input queue and stall the whole pipeline.
+     */
+    if (m_parameters->isFlite3aaOtf() == false) {
+        newFrame->setRequest(PIPE_FLITE, true);
+    }
+
+    /*
+     * Keep one internal capture path alive so ShotDone continues and
+     * the request pump does not deadlock.
+     *
+     * In non-OTF + 3AA-ISP OTF topology, 3AA capture(3AC) is the safest
+     * bootstrap path for stable first-frame dequeues.
+     */
+    if (m_parameters->isFlite3aaOtf() == true
+        || (m_parameters->isFlite3aaOtf() == false && m_parameters->is3aaIspOtf() == true)) {
+        newFrame->setRequest(PIPE_3AC, true);
+    }
+
     /* 3. Update the metadata with m_currentShot into frame */
     if (m_currentShot == NULL) {
         CLOGE2("ERR(%s[%d]):m_currentShot is NULL", __FUNCTION__, __LINE__);
@@ -2470,16 +2640,44 @@ status_t ExynosCamera3::m_createInternalFrameFunc(void)
 
     /* 5. Push the frame to 3AA */
     if (m_parameters->isFlite3aaOtf() == false) {
-        factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_FLITE], PIPE_FLITE);
-        factory->pushFrameToPipe(&newFrame, PIPE_FLITE);
-    } else {
-        if (m_parameters->isMcscVraOtf() == true) {
-            factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
-        } else {
-            factory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
-            factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+        ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_FLITE], PIPE_FLITE);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setOutputFrameQToPipe on FLITE. ret(%d)", ret);
+            return ret;
         }
-        factory->pushFrameToPipe(&newFrame, PIPE_3AA);
+
+        ret = factory->pushFrameToPipe(&newFrame, PIPE_FLITE);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to pushFrameToPipe on FLITE. ret(%d)", ret);
+            return ret;
+        }
+    } else {
+        if (factory->isMcscVraOtf() == true) {
+            ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+        } else {
+            ret = factory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+            if (ret != NO_ERROR) {
+                CLOGE2("Failed to setFrameDoneQToPipe on 3AA. ret(%d)", ret);
+                return ret;
+            }
+
+            ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+            if (ret != NO_ERROR) {
+                CLOGE2("Failed to setOutputFrameQToPipe on VRA. ret(%d)", ret);
+                return ret;
+            }
+        }
+
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setOutputFrameQToPipe on 3AA. ret(%d)", ret);
+            return ret;
+        }
+
+        ret = factory->pushFrameToPipe(&newFrame, PIPE_3AA);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to pushFrameToPipe on 3AA. ret(%d)", ret);
+            return ret;
+        }
     }
 
     return ret;
@@ -2510,6 +2708,18 @@ status_t ExynosCamera3::m_createPrepareFrameFunc(__unused ExynosCameraRequest *r
         vraBufferManager[i] = NULL;
     }
     factory = m_frameFactory[FRAME_FACTORY_TYPE_CAPTURE_PREVIEW];
+    if (factory == NULL) {
+        CLOGE2("FRAME_FACTORY_TYPE_CAPTURE_PREVIEW factory is NULL");
+        return INVALID_OPERATION;
+    }
+
+    if (factory->isCreated() == false) {
+        ret = factory->create();
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to create preview frame factory. ret(%d)", ret);
+            return ret;
+        }
+    }
 
     if (m_factoryStartFlag == true) {
         m_factoryStartFlag = false;
@@ -2576,7 +2786,7 @@ status_t ExynosCamera3::m_createPrepareFrameFunc(__unused ExynosCameraRequest *r
         }
     }
 
-    if (m_parameters->isMcscVraOtf() == false) {
+    if (factory->isMcscVraOtf() == false) {
         vraBufferManager[OUTPUT_NODE] = m_vraBufferMgr;
 
         ret = factory->setBufferManagerToPipe(vraBufferManager, PIPE_VRA);
@@ -2666,6 +2876,14 @@ status_t ExynosCamera3::m_createPrepareFrameFunc(__unused ExynosCameraRequest *r
 #endif
 
     /* 3. Update the metadata with m_currentShot into frame */
+    if (pipeId == PIPE_FLITE) {
+        newFrame->setRequest(PIPE_FLITE, true);
+
+        if (m_parameters->isFlite3aaOtf() == false && m_parameters->is3aaIspOtf() == true) {
+            newFrame->setRequest(PIPE_3AC, true);
+        }
+    }
+
     ret = newFrame->setMetaData(m_currentShot);
 
     /* 4. Attach the buffers into frame */
@@ -2694,14 +2912,43 @@ status_t ExynosCamera3::m_createPrepareFrameFunc(__unused ExynosCameraRequest *r
         return ret;
     }
 
-    /* 5. Push the frame to 3AA */
-    if (m_parameters->isMcscVraOtf() == true) {
-        factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
-    } else {
-        factory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
-        factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+    /* 5. Push the frame to startup pipe (FLITE for non-OTF, 3AA for OTF) */
+    if (pipeId == PIPE_FLITE) {
+        ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_FLITE], PIPE_FLITE);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setOutputFrameQToPipe on FLITE prepare path. ret(%d)", ret);
+            return ret;
+        }
     }
-    factory->pushFrameToPipe(&newFrame, pipeId);
+
+    /*
+     * 3AA thread is started unconditionally in startInitialThreads().
+     * Always wire an output queue for PIPE_3AA before starting threads.
+     */
+    ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+    if (ret != NO_ERROR) {
+        CLOGE2("Failed to setOutputFrameQToPipe on 3AA prepare path. ret(%d)", ret);
+        return ret;
+    }
+
+    if (factory->isMcscVraOtf() == false) {
+        ret = factory->setFrameDoneQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setFrameDoneQToPipe on 3AA prepare path. ret(%d)", ret);
+            return ret;
+        }
+
+        ret = factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_VRA], PIPE_VRA);
+        if (ret != NO_ERROR) {
+            CLOGE2("Failed to setOutputFrameQToPipe on VRA prepare path. ret(%d)", ret);
+            return ret;
+        }
+    }
+    ret = factory->pushFrameToPipe(&newFrame, pipeId);
+    if (ret != NO_ERROR) {
+        CLOGE2("Failed to pushFrameToPipe on prepare frame. pipeId(%d), ret(%d)", pipeId, ret);
+        return ret;
+    }
 
     /* before starting framefactory, we should set bayer prepare buffer count (max prepare count depend on 3aa count) */
     if ((factory->checkPipeThreadRunning(m_getBayerPipeId()) == false) &&
@@ -3020,8 +3267,6 @@ status_t ExynosCamera3::m_searchFrameFromList(List<ExynosCameraFrame *> *list, M
 status_t ExynosCamera3::m_removeFrameFromList(List<ExynosCameraFrame *> *list, Mutex *listLock, ExynosCameraFrame *frame)
 {
     ExynosCameraFrame *curFrame = NULL;
-    int frameCount = 0;
-    int curFrameCount = 0;
     List<ExynosCameraFrame *>::iterator r;
 
     if (frame == NULL) {
@@ -3035,7 +3280,6 @@ status_t ExynosCamera3::m_removeFrameFromList(List<ExynosCameraFrame *> *list, M
         return INVALID_OPERATION;
     }
 
-    frameCount = frame->getFrameCount();
     r = list->begin()++;
 
     do {
@@ -3045,18 +3289,15 @@ status_t ExynosCamera3::m_removeFrameFromList(List<ExynosCameraFrame *> *list, M
             return INVALID_OPERATION;
         }
 
-        curFrameCount = curFrame->getFrameCount();
-        if (frameCount == curFrameCount) {
-            CLOGV2("frame count match: expected(%d), current(%d)", frameCount, curFrameCount);
+        if (curFrame == frame) {
+            CLOGV2("frame pointer match: frameCount(%d)", frame->getFrameCount());
             list->erase(r);
             return NO_ERROR;
         }
-        CLOGW2("frame count mismatch: expected(%d), current(%d)", frameCount, curFrameCount);
-        /* curFrame->printEntity(); */
         r++;
     } while (r != list->end());
 
-    CLOGE2("Cannot find match frame!!!");
+    CLOGE2("Cannot find match frame(pointer=%p, frameCount=%d)", frame, frame->getFrameCount());
 
     return INVALID_OPERATION;
 }
@@ -3235,7 +3476,10 @@ bool ExynosCamera3::m_frameFactoryCreateThreadFunc(void)
 
     if (framefactory->isCreated() == false) {
         CLOGD2("framefactory create");
-        framefactory->create();
+        ret = framefactory->create();
+        if (ret != NO_ERROR) {
+            CLOGE2("framefactory create failed, ret(%d)", ret);
+        }
     } else {
         CLOGD2("framefactory already create");
     }
@@ -3290,7 +3534,12 @@ bool ExynosCamera3::m_frameFactoryStartThreadFunc(void)
     /* 3. Push the prepare frame into 3AA Pipe
      * - call initPipes()
      */
-    m_createPrepareFrameFunc(request);
+    ret = m_createPrepareFrameFunc(request);
+    if (ret != NO_ERROR) {
+        ALOGE("ERR(%s[%d]):m_createPrepareFrameFunc() failed, initPipes may have failed. ret %d",
+                __FUNCTION__, __LINE__, ret);
+        return false;
+    }
     for (uint32_t i = 0; i < prepare; i++) {
         ret = m_createFrameFunc();
         if (ret != NO_ERROR)
@@ -3317,23 +3566,26 @@ bool ExynosCamera3::m_frameFactoryStartThreadFunc(void)
         }
         m_reprocessingDoneQ->release();
         m_pipeCaptureFrameDoneQ->release();
-        m_mainThread->run(PRIORITY_URGENT_DISPLAY);
+        m_mainThread->run("ExynosThread", PRIORITY_URGENT_DISPLAY);
 
-        m_previewStream3AAThread->run(PRIORITY_DEFAULT);
-        if (m_parameters->isMcscVraOtf() == false)
-            m_previewStreamVRAThread->run(PRIORITY_DEFAULT);
-        if (m_flagBayerRequest == true)
-            m_previewStreamBayerThread->run(PRIORITY_DEFAULT);
-        m_duplicateBufferThread->run(PRIORITY_DEFAULT);
-        m_monitorThread->run(PRIORITY_DEFAULT);
+        const bool needsBayerThread =
+                (m_parameters->isFlite3aaOtf() == false) || (m_flagBayerRequest == true);
 
-        m_internalFrameThread->run(PRIORITY_DEFAULT);
+        m_previewStream3AAThread->run("ExynosThread", PRIORITY_DEFAULT);
+        if (factory->isMcscVraOtf() == false)
+            m_previewStreamVRAThread->run("ExynosThread", PRIORITY_DEFAULT);
+        if (needsBayerThread == true)
+            m_previewStreamBayerThread->run("ExynosThread", PRIORITY_DEFAULT);
+        m_duplicateBufferThread->run("ExynosThread", PRIORITY_DEFAULT);
+        m_monitorThread->run("ExynosThread", PRIORITY_DEFAULT);
+
+        m_internalFrameThread->run("ExynosThread", PRIORITY_DEFAULT);
 
 #ifdef USE_INTERNAL_FRAME
         /* internal frame */
-        m_internalFrameHandlerThread->run(PRIORITY_DEFAULT);
+        m_internalFrameHandlerThread->run("ExynosThread", PRIORITY_DEFAULT);
 #endif /* #ifdef USE_INTERNAL_FRAME */
-        if (m_flagBayerRequest == true
+        if (needsBayerThread == true
             && factory->checkPipeThreadRunning(m_getBayerPipeId()) == false)
             factory->startThread(m_getBayerPipeId());
     } else {
@@ -3373,6 +3625,17 @@ status_t ExynosCamera3::m_constructFrameFactory(void)
     for (int i = 0; i < FRAME_FACTORY_TYPE_MAX; i++) {
         factory = m_frameFactory[i];
         if ((factory != NULL) && (factory->isCreated() == false)) {
+            bool isDuplicatedFactory = false;
+            for (int j = 0; j < i; j++) {
+                if (m_frameFactory[j] == factory) {
+                    isDuplicatedFactory = true;
+                    break;
+                }
+            }
+            if (isDuplicatedFactory == true) {
+                continue;
+            }
+
             factory->setFrameManager(m_frameMgr);
             m_frameFactoryQ->pushProcessQ(&factory);
         }
@@ -3722,10 +3985,14 @@ status_t ExynosCamera3::m_setupEntity(uint32_t pipeId, ExynosCameraFrame *newFra
     }
 
     if (entityBufferState == ENTITY_BUFFER_STATE_REQUESTED) {
-        ret = m_setDstBuffer(pipeId, newFrame, dstBuf);
-        if (ret < 0) {
-            CLOGE2("m_setDstBuffer fail, pipeId(%d), ret(%d)", pipeId, ret);
-            return ret;
+        if (pipeId == PIPE_3AA && m_parameters->is3aaIspOtf() == true) {
+            CLOGV2("skip dst buffer allocation for PIPE_3AA in 3AA-ISP OTF mode");
+        } else {
+            ret = m_setDstBuffer(pipeId, newFrame, dstBuf);
+            if (ret < 0) {
+                CLOGE2("m_setDstBuffer fail, pipeId(%d), ret(%d)", pipeId, ret);
+                return ret;
+            }
         }
     }
 
@@ -3793,6 +4060,13 @@ status_t ExynosCamera3::m_setDstBuffer(uint32_t pipeId, ExynosCameraFrame *newFr
         if (ret < 0) {
             CLOGE2("getBufferManager(DST) fail, pipeId(%d), ret(%d)", pipeId, ret);
             return ret;
+        }
+
+        if (bufferMgr == NULL &&
+            (pipeId == PIPE_FLITE || pipeId == PIPE_3AC) &&
+            m_fliteBufferMgr != NULL) {
+            CLOGW2("fallback to m_fliteBufferMgr for pipeId(%d) dst buffer", pipeId);
+            bufferMgr = m_fliteBufferMgr;
         }
 
         if (bufferMgr == NULL) {
@@ -3872,6 +4146,13 @@ status_t ExynosCamera3::m_setDstBuffer(uint32_t pipeId, ExynosCameraFrame *newFr
             return ret;
         }
 
+        if (bufMgr == NULL &&
+            (pipeId == PIPE_FLITE || pipeId == PIPE_3AC) &&
+            m_fliteBufferMgr != NULL) {
+            CLOGW2("fallback to m_fliteBufferMgr for pipeId(%d) dst buffer", pipeId);
+            bufMgr = m_fliteBufferMgr;
+        }
+
         if (bufMgr == NULL) {
             CLOGE2("buffer manager is NULL, pipeId(%d)", pipeId);
             return BAD_VALUE;
@@ -3948,27 +4229,49 @@ status_t ExynosCamera3::m_getBufferManager(uint32_t pipeId, ExynosCameraBufferMa
 {
     status_t ret = NO_ERROR;
     ExynosCameraBufferManager **bufMgrList[2] = {NULL};
+    *bufMgr = NULL;
+
+    if (direction > DST_BUFFER_DIRECTION) {
+        CLOGE2("Invalid direction(%d) for pipeId(%d)", direction, pipeId);
+        return BAD_VALUE;
+    }
 
     switch (pipeId) {
     case PIPE_FLITE:
         bufMgrList[0] = NULL;
-        bufMgrList[1] = &m_bayerBufferMgr;
+        /*
+         * RAW stream uses service-managed bayer buffers.
+         * Preview/capture without RAW stream must use internal FLITE bayer buffers.
+         */
+        if (m_bayerBufferMgr != NULL)
+            bufMgrList[1] = &m_bayerBufferMgr;
+        else
+            bufMgrList[1] = &m_fliteBufferMgr;
         break;
     case PIPE_3AA_ISP:
         bufMgrList[0] = &m_3aaBufferMgr;
         bufMgrList[1] = &m_ispBufferMgr;
         break;
-    case PIPE_3AA:
+    case PIPE_3AA: {
         bufMgrList[0] = &m_3aaBufferMgr;
         bufMgrList[1] = &m_ispBufferMgr;
         break;
+    }
     case PIPE_3AC:
         bufMgrList[0] = NULL;
-        bufMgrList[1] = &m_bayerBufferMgr;
+        if (m_bayerBufferMgr != NULL)
+            bufMgrList[1] = &m_bayerBufferMgr;
+        else
+            bufMgrList[1] = &m_fliteBufferMgr;
         break;
     case PIPE_ISP:
         bufMgrList[0] = &m_ispBufferMgr;
         bufMgrList[1] = &m_internalScpBufferMgr;
+        break;
+    case PIPE_ISPC:
+    case PIPE_SCC:
+        bufMgrList[0] = NULL;
+        bufMgrList[1] = &m_yuvCaptureBufferMgr;
         break;
     case PIPE_SCP:
         bufMgrList[0] = NULL;
@@ -4025,7 +4328,9 @@ status_t ExynosCamera3::m_getBufferManager(uint32_t pipeId, ExynosCameraBufferMa
         break;
     }
 
-    *bufMgr = *bufMgrList[direction];
+    if (bufMgrList[direction] != NULL)
+        *bufMgr = *bufMgrList[direction];
+
     return ret;
 }
 
@@ -4360,14 +4665,23 @@ bool ExynosCamera3::m_captureThreadFunc()
         goto CLEAN;
     }
 
-    m_captureStreamThread->run(PRIORITY_DEFAULT);
+    m_captureStreamThread->run("ExynosThread", PRIORITY_DEFAULT);
 
     frameCount = frame->getFrameCount();
 
     CLOGV2("frame frameCount(%d)", frameCount);
 
     request = m_requestMgr->getServiceRequest(frameCount);
+    if (request == NULL) {
+        CLOGE2("request is NULL, frameCount(%d)", frameCount);
+        goto CLEAN;
+    }
+
     factory = request->getFrameFactory(HAL_STREAM_ID_JPEG);
+    if (factory == NULL) {
+        CLOGE2("factory is NULL, frameCount(%d)", frameCount);
+        goto CLEAN;
+    }
 
     if (m_parameters->isReprocessing() == true) {
         if (m_parameters->isUseYuvReprocessingForThumbnail() == true) {
@@ -4396,6 +4710,10 @@ bool ExynosCamera3::m_captureThreadFunc()
             pipeId = PIPE_3AA;
             if (m_parameters->isUsing3acForIspc() == true)
                 bufPipeId = PIPE_3AC;
+            else if (m_parameters->needGSCForCapture(getCameraId()) == true)
+                /* SR261/front: PIPE_ISPC has no V4L2 hardware node (I0C is never opened).
+                 * Use PIPE_SCP (SCP preview output, always filled) as the capture source. */
+                bufPipeId = PIPE_SCP;
             else
                 bufPipeId = PIPE_ISPC;
         } else {
@@ -4403,16 +4721,18 @@ bool ExynosCamera3::m_captureThreadFunc()
             bufPipeId = PIPE_ISPC;
         }
 
-        newFrame = m_sccCaptureSelector->selectDynamicFrames(1, pipeId, isSrc, retryCount, factory->getNodeType(bufPipeId));
+        m_sccCaptureSelector->setWaitTime(200000000);
+        newFrame = m_sccCaptureSelector->selectCaptureFrames(1, frameCount, pipeId, isSrc, retryCount, factory->getNodeType(bufPipeId));
 
         if (newFrame == NULL) {
             CLOGE2("newFrame is NULL");
             goto CLEAN;
         }
 
-        if (frameCount != newFrame->getFrameCount())
+        if (frameCount != newFrame->getFrameCount()) {
             CLOGW2("Selected frame count is not match! frame(%d), selected(%d)",
                     frameCount, newFrame->getFrameCount());
+        }
 
         m_captureProcessList.push_back(newFrame);
 
@@ -4429,6 +4749,19 @@ bool ExynosCamera3::m_captureThreadFunc()
         return false;
 
 CLEAN:
+    if (newFrame != NULL && newFrame != frame && m_parameters->isReprocessing() == false) {
+        newFrame->frameUnlock();
+        ret = m_removeFrameFromList(&m_captureProcessList, &m_captureProcessLock, newFrame);
+        if (ret != NO_ERROR)
+            CLOGW2("remove frame from m_captureProcessList fail, ret(%d)", ret);
+
+        newFrame->printEntity();
+        CLOGD2("Picture frame delete(%d)", newFrame->getFrameCount());
+        newFrame->decRef();
+        m_frameMgr->deleteFrame(newFrame);
+        newFrame = NULL;
+    }
+
     if (frame != NULL) {
         if (m_parameters->isReprocessing() == true) {
             frame->frameUnlock();
@@ -4583,6 +4916,10 @@ bool ExynosCamera3::m_captureStreamThreadFunc(void)
             CLOGE2("wait and pop fail, ret(%d)", ret);
             /* TODO: doing exception handling */
         }
+
+        if (m_flushFlag == true || m_flushInProgress == true)
+            return false;
+
         goto FUNC_EXIT;
     }
 
@@ -4678,11 +5015,26 @@ bool ExynosCamera3::m_captureStreamThreadFunc(void)
         /* Continue to JPEG processing stage in HWFC mode */
         if (m_parameters->isHWFCEnabled() == false)
             break;
+        [[fallthrough]];
     case PIPE_JPEG:
     case PIPE_JPEG_REPROCESSING:
         ret = m_handleJpegFrame(frame);
         if (ret != NO_ERROR) {
+            List<ExynosCameraFrame *> *list = NULL;
+            Mutex *listLock = NULL;
+#if defined(ENABLE_FULL_FRAME)
+            list = &m_processList;
+            listLock = &m_processLock;
+#else
+            list = &m_captureProcessList;
+            listLock = &m_captureProcessLock;
+#endif
             CLOGE2("m_handleJpegFrame fail, pipeId(%d), ret(%d)", pipeId, ret);
+            m_removeFrameFromList(list, listLock, frame);
+            frame->decRef();
+            m_frameMgr->deleteFrame(frame);
+            frame = NULL;
+            ret = NO_ERROR;
             goto FUNC_EXIT;
         }
         break;
@@ -4734,6 +5086,9 @@ bool ExynosCamera3::m_captureStreamThreadFunc(void)
     }
 
 FUNC_EXIT:
+        if (m_flushFlag == true || m_flushInProgress == true)
+            return false;
+
         Mutex::Autolock l(m_captureProcessLock);
         if (m_captureProcessList.size() > 0)
             return true;
@@ -4743,7 +5098,7 @@ FUNC_EXIT:
 
 status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
 {
-    status_t ret = 0;
+    status_t ret = NO_ERROR;
     ExynosCameraRequest* request = NULL;
     ExynosCameraBufferManager *bufferMgr = NULL;
     ExynosCameraBuffer srcBuffer;
@@ -4763,11 +5118,34 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
     struct camera2_shot_ext *temp_ext = new struct camera2_shot_ext;
     struct camera2_shot_ext *result_ext = new struct camera2_shot_ext;
 
+    if (frame == NULL) {
+        CLOGE2("frame is NULL");
+        ret = BAD_VALUE;
+        goto FUNC_EXIT;
+    }
+
+    if (temp_ext == NULL || result_ext == NULL) {
+        CLOGE2("failed to allocate camera2_shot_ext");
+        ret = NO_MEMORY;
+        goto FUNC_EXIT;
+    }
+
     memset(temp_ext, 0x00, sizeof(struct camera2_shot_ext));
     memset(result_ext, 0x00, sizeof(struct camera2_shot_ext));
 
     request = m_requestMgr->getServiceRequest(frame->getFrameCount());
+    if (request == NULL) {
+        CLOGE2("request is NULL, frameCount(%d)", frame->getFrameCount());
+        ret = BAD_VALUE;
+        goto FUNC_EXIT;
+    }
+
     factory = request->getFrameFactory(HAL_STREAM_ID_JPEG);
+    if (factory == NULL) {
+        CLOGE2("factory is NULL, frameCount(%d)", frame->getFrameCount());
+        ret = BAD_VALUE;
+        goto FUNC_EXIT;
+    }
 
     zoomRatio = m_parameters->getZoomRatio(m_parameters->getZoomLevel()) / 1000;
 
@@ -4790,7 +5168,10 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
 #else
         switch (getCameraId()) {
             case CAMERA_ID_FRONT:
-                pipeId_src = PIPE_ISP;
+                /* In 3AA-ISP OTF mode there is no separate PIPE_ISP frame entity
+                 * (skipped in createNewFrame() when m_flag3aaIspOTF==true).
+                 * Use PIPE_3AA which is the MCPipe holding all OTF-chained nodes. */
+                pipeId_src = (m_parameters->is3aaIspOtf() == true) ? PIPE_3AA : PIPE_ISP;
                 pipeId_gsc = PIPE_GSC_PICTURE;
                 break;
             default:
@@ -4809,10 +5190,15 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
         else if (m_parameters->isUsing3acForIspc() == true)
             ret = frame->getDstBuffer(pipeId_src, &srcBuffer, factory->getNodeType(PIPE_3AC));
         else
-            ret = frame->getDstBuffer(pipeId_src, &srcBuffer, factory->getNodeType(PIPE_ISPC));
+            /* SR261 front (OTF mode): PIPE_ISPC has no V4L2 node (I0C never opened in m_initPipes).
+             * PIPE_SCP (FIMC_IS_VIDEO_SCP_NUM, CAPTURE_NODE_7) IS wired and filled every frame.
+             * GSC will center-crop SCP output to target aspect ratio and scale to picture size. */
+            ret = frame->getDstBuffer(pipeId_src, &srcBuffer, factory->getNodeType(PIPE_SCP));
 
-        if (ret < 0)
+        if (ret < 0) {
             CLOGE2("getDstBuffer fail, pipeId(%d), ret(%d)", pipeId_src, ret);
+            goto FUNC_EXIT;
+        }
 
         shot_stream = (struct camera2_stream *)(srcBuffer.addr[srcBuffer.planeCount-1]);
         if (shot_stream != NULL) {
@@ -4830,7 +5216,8 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
                     shot_stream->output_crop_region[3]);
         } else {
             CLOGE2("shot_stream is NULL");
-            return INVALID_OPERATION;
+            ret = INVALID_OPERATION;
+            goto FUNC_EXIT;
         }
 
         /* should change size calculation code in pure bayer */
@@ -4845,7 +5232,15 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
 #if defined(ENABLE_FULL_FRAME)
         pictureFormat = m_parameters->getHwPreviewFormat();
 #else
-        pictureFormat = m_parameters->getHwPictureFormat();
+        /* In 3AA-ISP OTF mode the capture source is PIPE_SCP (preview buffer).
+         * SCP is configured with V4L2_PIX_FMT_NV21M (preview format), NOT with
+         * SCC_OUTPUT_COLOR_FMT / YUYV which is for the ISPC/SCC path only.
+         * Passing the wrong format here makes the GSC misinterpret the multi-
+         * plane NV21M buffer as packed YUYV → scrambled pixel output. */
+        pictureFormat = (m_parameters->is3aaIspOtf() == true &&
+                         m_parameters->isUsing3acForIspc() == false)
+                      ? m_parameters->getHwPreviewFormat()
+                      : m_parameters->getHwPictureFormat();
 #endif
 
         srcRect.x = shot_stream->output_crop_region[0];
@@ -4878,9 +5273,21 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
                 &srcRect.x, &srcRect.y,
                 &srcRect.w, &srcRect.h,
                 2, 2, 0, zoomRatio);
+        if (ret != NO_ERROR) {
+            CLOGE2("getCropRectAlign fail, ret(%d)", ret);
+            goto FUNC_EXIT;
+        }
 
         ret = frame->setSrcRect(pipeId_gsc, &srcRect);
+        if (ret < 0) {
+            CLOGE2("setSrcRect fail, ret(%d)", ret);
+            goto FUNC_EXIT;
+        }
         ret = frame->setDstRect(pipeId_gsc, &dstRect);
+        if (ret < 0) {
+            CLOGE2("setDstRect fail, ret(%d)", ret);
+            goto FUNC_EXIT;
+        }
 #endif
 
         CLOGD2("srcRect size (%d, %d, %d, %d %d %d)",
@@ -4891,37 +5298,55 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
         ret = m_setupEntity(pipeId_gsc, frame, &srcBuffer, NULL);
 
         if (ret < 0) {
-            CLOGE2("setupEntity fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            CLOGE2("setupEntity fail, pipeId(%d), ret(%d)", pipeId_gsc, ret);
+            goto FUNC_EXIT;
         }
 
         // Update frame's exposureTime from request result's exposureTime
         frame->getMetaData(temp_ext);
         if ((temp_ext->shot.dm.sensor.exposureTime) == 0) {
-            request = m_requestMgr->getServiceRequest(frame->getFrameCount());
             ret = request->getResultShot(result_ext);
             if (ret < 0) {
                 CLOGE2("getResultShot fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+                goto FUNC_EXIT;
             }
             temp_ext->shot.dm.sensor.exposureTime = result_ext->shot.dm.sensor.exposureTime;
-            frame->setMetaData(temp_ext);
+            ret = frame->setMetaData(temp_ext);
+            if (ret < 0) {
+                CLOGE2("setMetaData fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+                goto FUNC_EXIT;
+            }
         }
 
-        factory->pushFrameToPipe(&frame, pipeId_gsc);
-        factory->setOutputFrameQToPipe(m_pipeCaptureFrameDoneQ, pipeId_gsc);
+        ret = factory->setOutputFrameQToPipe(m_pipeCaptureFrameDoneQ, pipeId_gsc);
+        if (ret < 0) {
+            CLOGE2("setOutputFrameQToPipe fail, pipeId(%d), ret(%d)", pipeId_gsc, ret);
+            goto FUNC_EXIT;
+        }
+
+        ret = factory->pushFrameToPipe(&frame, pipeId_gsc);
+        if (ret < 0) {
+            CLOGE2("pushFrameToPipe fail, pipeId(%d), ret(%d)", pipeId_gsc, ret);
+            goto FUNC_EXIT;
+        }
 
     } else { /* m_parameters->needGSCForCapture(getCameraId()) == false */
         ret = frame->getDstBuffer(pipeId_src, &srcBuffer);
 #if defined(ENABLE_FULL_FRAME)
-        if (ret < 0)
+        if (ret < 0) {
             CLOGE2("getDstBuffer fail, pipeId(%d), ret(%d)", pipeId_src, ret);
+            goto FUNC_EXIT;
+        }
 
         ret = m_setupEntity(pipeId_jpeg, frame, &srcBuffer, NULL);
         if (ret < 0) {
             CLOGE2("setupEntity fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            goto FUNC_EXIT;
         }
 #else
         if (ret < 0) {
             CLOGE2("getDstBuffer fail, pipeId(%d), ret(%d)", pipeId_src, ret);
+            goto FUNC_EXIT;
         } else {
             /* getting jpeg buffer from service buffer */
             ExynosCameraStream *stream = NULL;
@@ -4931,7 +5356,8 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
 
             if (stream == NULL) {
                 CLOGE2("stream is NULL");
-                return INVALID_OPERATION;
+                ret = INVALID_OPERATION;
+                goto FUNC_EXIT;
             }
 
             stream->getID(&streamId);
@@ -4941,15 +5367,37 @@ status_t ExynosCamera3::m_handleIsChainDone(ExynosCameraFrame *frame)
             ret = bufferMgr->getBuffer(&bufIndex, EXYNOS_CAMERA_BUFFER_POSITION_IN_HAL, &dstBuffer);
             if (ret < 0) {
                 CLOGE2("bufferMgr getBuffer fail, frameCount(%d), ret(%d)", frame->getFrameCount(), ret);
+                goto FUNC_EXIT;
             }
         }
         ret = m_setupEntity(pipeId_jpeg, frame, &srcBuffer, &dstBuffer);
         if (ret < 0) {
             CLOGE2("setupEntity fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            goto FUNC_EXIT;
         }
 #endif
-        factory->setOutputFrameQToPipe(m_pipeCaptureFrameDoneQ, pipeId_jpeg);
-        factory->pushFrameToPipe(&frame, pipeId_jpeg);
+        ret = factory->setOutputFrameQToPipe(m_pipeCaptureFrameDoneQ, pipeId_jpeg);
+        if (ret < 0) {
+            CLOGE2("setOutputFrameQToPipe fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            goto FUNC_EXIT;
+        }
+
+        ret = factory->pushFrameToPipe(&frame, pipeId_jpeg);
+        if (ret < 0) {
+            CLOGE2("pushFrameToPipe fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            goto FUNC_EXIT;
+        }
+    }
+
+FUNC_EXIT:
+    if (temp_ext != NULL) {
+        delete temp_ext;
+        temp_ext = NULL;
+    }
+
+    if (result_ext != NULL) {
+        delete result_ext;
+        result_ext = NULL;
     }
 
     return ret;
@@ -4970,8 +5418,22 @@ status_t ExynosCamera3::m_handleScalerDone(ExynosCameraFrame *frame)
 
     unsigned int completeBufferCount = 0;
 
+    if (frame == NULL) {
+        CLOGE2("frame is NULL");
+        return BAD_VALUE;
+    }
+
     request = m_requestMgr->getServiceRequest(frame->getFrameCount());
+    if (request == NULL) {
+        CLOGE2("request is NULL, frameCount(%d)", frame->getFrameCount());
+        return BAD_VALUE;
+    }
+
     factory = request->getFrameFactory(HAL_STREAM_ID_JPEG);
+    if (factory == NULL) {
+        CLOGE2("factory is NULL, frameCount(%d)", frame->getFrameCount());
+        return BAD_VALUE;
+    }
 
     //////////////////////////////////////////////////////////
     /* TODO: Need to decision pipeId both current and next */
@@ -5015,6 +5477,7 @@ status_t ExynosCamera3::m_handleScalerDone(ExynosCameraFrame *frame)
         /* TODO: doing exception handling */
     }
 #else
+    unsigned int requiredDuplicateBufferCount = 0;
     /*
      * internal scp buffer should be return to buffer manager before creating jpeg output buffer.
      * so, we should compare complete buffer count + 1
@@ -5028,7 +5491,16 @@ status_t ExynosCamera3::m_handleScalerDone(ExynosCameraFrame *frame)
     if (frame->getFrameServiceBayer() == true)
         completeBufferCount --;
 
-    if(completeBufferCount == (unsigned int)request->getDuplicateBufferCount()) {
+    /*
+     * For capture frames, duplicate count includes one extra internal stage
+     * from this scaler-done path. Account for it so JPEG-only captures can
+     * return internal SCP buffers and keep preview streaming.
+     */
+    requiredDuplicateBufferCount = completeBufferCount;
+    if (frame->getFrameCapture() == true)
+        requiredDuplicateBufferCount++;
+
+    if(requiredDuplicateBufferCount == (unsigned int)request->getDuplicateBufferCount()) {
         /* handle src buffer of gsc */
         ret = m_getBufferManager(pipeId_gsc, &bufferMgr, SRC_BUFFER_DIRECTION);
         if (ret < 0) {
@@ -5135,9 +5607,23 @@ status_t ExynosCamera3::m_handleThumbnailReprocessingFrame(ExynosCameraFrame *fr
     yuvReprocessingBuffer.index = -2;
     thumbnailBuffer.index = -2;
 
+    if (frame == NULL) {
+        CLOGE2("frame is NULL");
+        return BAD_VALUE;
+    }
+
     frameCount = frame->getFrameCount();
     request = m_requestMgr->getServiceRequest(frameCount);
+    if (request == NULL) {
+        CLOGE2("request is NULL, frameCount(%d)", frameCount);
+        return BAD_VALUE;
+    }
+
     factory = request->getFrameFactory(HAL_STREAM_ID_JPEG);
+    if (factory == NULL) {
+        CLOGE2("factory is NULL, frameCount(%d)", frameCount);
+        return BAD_VALUE;
+    }
 
     pipeId = frame->getFirstEntity()->getPipeId();
 
@@ -5421,7 +5907,7 @@ status_t ExynosCamera3::m_handleYuvCaptureFrame(ExynosCameraFrame *frame)
                 CLOGE2("Failed to putBuffer to m_thumbnailBufferMgr. bufferIndex %d",
                         dstBuffer.index);
             }
-            CLOGI2("INFO(%s[%d]): Thumbnail image disposed at pipeId %d node %d, FrameCnt %d",
+            CLOGI2("Thumbnail image disposed at pipeId %d node %d, FrameCnt %d",
                     pipeId_src, PIPE_MCSC4_REPROCESSING, frame->getFrameCount());
         }
 
@@ -5463,7 +5949,13 @@ status_t ExynosCamera3::m_handleYuvCaptureFrame(ExynosCameraFrame *frame)
 #if defined(ENABLE_FULL_FRAME)
             pictureFormat = m_parameters->getHwPreviewFormat();
 #else
-            pictureFormat = m_parameters->getHwPictureFormat();
+            /* In 3AA-ISP OTF mode the capture source is PIPE_SCP (NV21M).
+             * Use preview format — not SCC_OUTPUT_COLOR_FMT (YUYV) — as the
+             * GSC input colorFormat to avoid format-mismatch pixel scrambling. */
+            pictureFormat = (m_parameters->is3aaIspOtf() == true &&
+                             m_parameters->isUsing3acForIspc() == false)
+                          ? m_parameters->getHwPreviewFormat()
+                          : m_parameters->getHwPictureFormat();
 #endif
 
             srcRect.x = shot_stream->output_crop_region[0];
@@ -5563,17 +6055,41 @@ status_t ExynosCamera3::m_handleYuvCaptureFrame(ExynosCameraFrame *frame)
 
 status_t ExynosCamera3::m_handleJpegFrame(ExynosCameraFrame *frame)
 {
-    status_t ret = 0;
+    status_t ret = NO_ERROR;
     int pipeId_jpeg = -1;
     int pipeId_src = -1;
+    int frameDonePipeId = -1;
+    bool useHwfcPath = false;
     ExynosCameraRequest *request = NULL;
     ExynosCamera3FrameFactory * factory = NULL;
     ExynosCameraBufferManager *bufferMgr = NULL;
     ExynosCameraBuffer buffer;
     int jpegOutputSize = -1;
+    entity_buffer_state_t bufferState = ENTITY_BUFFER_STATE_NOREQ;
+    camera3_buffer_status_t jpegResultStatus = CAMERA3_BUFFER_STATUS_OK;
+
+    buffer.index = -1;
 
     request = m_requestMgr->getServiceRequest(frame->getFrameCount());
+    if (request == NULL) {
+        CLOGE2("request is NULL. frameCount %d", frame->getFrameCount());
+        return BAD_VALUE;
+    }
+
     factory = request->getFrameFactory(HAL_STREAM_ID_JPEG);
+    if (factory == NULL) {
+        CLOGE2("factory is NULL. frameCount %d", frame->getFrameCount());
+        return BAD_VALUE;
+    }
+
+    {
+        ExynosCameraFrameEntity *doneEntity = frame->getFrameDoneEntity();
+        if (doneEntity != NULL) {
+            frameDonePipeId = doneEntity->getPipeId();
+        } else {
+            CLOGW2("frameDoneEntity is NULL. frameCount %d", frame->getFrameCount());
+        }
+    }
 
     //////////////////////////////////////////////////////////
     /* TODO: Need to decision pipeId both current and next */
@@ -5596,26 +6112,53 @@ status_t ExynosCamera3::m_handleJpegFrame(ExynosCameraFrame *frame)
         }
         pipeId_jpeg = PIPE_JPEG;
     }
+
+    /*
+     * Some front-only / non-HWFC topologies complete JPEG on PIPE_JPEG even when
+     * USE_JPEG_HWFC is globally enabled. Follow the actual done entity to avoid
+     * querying unsupported HWFC node types on preview factory.
+     */
+    if (frameDonePipeId == PIPE_JPEG) {
+        if (m_parameters->needGSCForCapture(getCameraId()) == true) {
+            pipeId_src = PIPE_GSC_PICTURE;
+        } else {
+            pipeId_src = (m_parameters->isOwnScc(getCameraId()) == true) ? PIPE_SCC : PIPE_ISPC;
+        }
+        pipeId_jpeg = PIPE_JPEG;
+    } else if (frameDonePipeId == PIPE_JPEG_REPROCESSING) {
+        if (m_parameters->needGSCForCapture(getCameraId()) == true) {
+            pipeId_src = PIPE_GSC_REPROCESSING;
+        } else {
+            pipeId_src = (m_parameters->isOwnScc(getCameraId()) == true) ? PIPE_SCC_REPROCESSING : PIPE_ISPC_REPROCESSING;
+        }
+        pipeId_jpeg = PIPE_JPEG_REPROCESSING;
+    }
+
+    useHwfcPath = (m_parameters->isHWFCEnabled() == true)
+                    && (frameDonePipeId != PIPE_JPEG)
+                    && (frameDonePipeId != PIPE_JPEG_REPROCESSING);
     //////////////////////////////////////////////////////////
 
-    if (m_parameters->isHWFCEnabled() == true) {
-        entity_buffer_state_t bufferState = ENTITY_BUFFER_STATE_NOREQ;
+    if (useHwfcPath == true) {
         ret = frame->getDstBufferState(PIPE_MCSC_REPROCESSING, &bufferState, factory->getNodeType(PIPE_HWFC_JPEG_DST_REPROCESSING));
         if (ret != NO_ERROR) {
             CLOGE2("Failed to getDstBufferState. frameCount %d pipeId %d node %d",
                     frame->getFrameCount(), PIPE_MCSC_REPROCESSING, PIPE_HWFC_JPEG_DST_REPROCESSING);
-            return INVALID_OPERATION;
+            jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+            ret = NO_ERROR;
         } else if (bufferState == ENTITY_BUFFER_STATE_ERROR) {
-            CLOGE2("Invalid JPEG buffer state. frameCount %d bufferState %d",
+            CLOGW2("Invalid JPEG buffer state. frameCount %d bufferState %d",
                     frame->getFrameCount(), bufferState);
-            return INVALID_OPERATION;
+            jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
         }
 
         ret = frame->getDstBuffer(PIPE_MCSC_REPROCESSING, &buffer, factory->getNodeType(PIPE_HWFC_JPEG_DST_REPROCESSING));
         if (ret != NO_ERROR) {
             CLOGE2("Failed to getDstBuffer. frameCount %d pipeId %d node %d",
                     frame->getFrameCount(), PIPE_MCSC_REPROCESSING, PIPE_HWFC_JPEG_DST_REPROCESSING);
-            return INVALID_OPERATION;
+            jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+            buffer.index = -1;
+            ret = NO_ERROR;
         }
     } else {
         ret = frame->setEntityState(pipeId_jpeg, ENTITY_STATE_FRAME_DONE);
@@ -5629,17 +6172,23 @@ status_t ExynosCamera3::m_handleJpegFrame(ExynosCameraFrame *frame)
         ret = m_getBufferManager(pipeId_src, &bufferMgr, DST_BUFFER_DIRECTION);
         if (ret < 0) {
             CLOGE2("getBufferManager(DST) fail, pipeId(%d), ret(%d)", pipeId_src, ret);
-            return ret;
+            jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+            ret = NO_ERROR;
         }
 
-        ret = frame->getSrcBuffer(pipeId_jpeg, &buffer);
-        if (ret < 0) {
-            CLOGE2("getSrcBuffer fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
-        }
+        if (bufferMgr != NULL) {
+            ret = frame->getSrcBuffer(pipeId_jpeg, &buffer);
+            if (ret < 0) {
+                CLOGE2("getSrcBuffer fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+                jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+            }
 
-        ret = m_putBuffers(bufferMgr, buffer.index);
-        if (ret < 0) {
-            CLOGE2("bufferMgr(DST)->putBuffers() fail, pipeId(%d), ret(%d)", pipeId_src, ret);
+            if (buffer.index >= 0) {
+                ret = m_putBuffers(bufferMgr, buffer.index);
+                if (ret < 0) {
+                    CLOGE2("bufferMgr(DST)->putBuffers() fail, pipeId(%d), ret(%d)", pipeId_src, ret);
+                }
+            }
         }
 
         /*
@@ -5657,6 +6206,9 @@ status_t ExynosCamera3::m_handleJpegFrame(ExynosCameraFrame *frame)
         ret = frame->getDstBuffer(pipeId_jpeg, &buffer);
         if (ret < 0) {
             CLOGE2("getDstBuffer fail, pipeId(%d), ret(%d)", pipeId_jpeg, ret);
+            jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+            buffer.index = -1;
+            ret = NO_ERROR;
         }
     }
 
@@ -5665,14 +6217,20 @@ status_t ExynosCamera3::m_handleJpegFrame(ExynosCameraFrame *frame)
 
     if (jpegOutputSize <= 0) {
         CLOGW2("jpegOutput size(%d) is invalid", jpegOutputSize);
-        jpegOutputSize = buffer.size[0];
+        jpegResultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+        jpegOutputSize = 0;
     }
 
     /* frame->printEntity(); */
-    m_pushJpegResult(frame, jpegOutputSize, &buffer);
+    ret = m_pushJpegResult(frame, jpegOutputSize, &buffer, jpegResultStatus);
+    if (ret != NO_ERROR) {
+        CLOGE2("m_pushJpegResult fail. frameCount %d ret %d", frame->getFrameCount(), ret);
+        return ret;
+    }
+
     m_captureCount--;
 
-    return ret;
+    return NO_ERROR;
 }
 
 status_t ExynosCamera3::m_handleBayerBuffer(ExynosCameraFrame *frame)
@@ -6052,7 +6610,7 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
         }
 
         break;
-    case PIPE_3AA:
+    case PIPE_3AA: {
         /* Notify ShotDone to mainThread */
         framecount = frame->getFrameCount();
         m_shotDoneQ->pushProcessQ(&framecount);
@@ -6121,16 +6679,16 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
             }
         }
 
+        ExynosCameraFrameSelector *bayerSelector = NULL;
         if (m_parameters->isReprocessing() == true) {
-            if (m_captureSelector == NULL) {
-                CLOGE2("m_captureSelector is NULL");
-                return INVALID_OPERATION;
-            }
+            bayerSelector = m_captureSelector;
         } else {
-            if (m_sccCaptureSelector == NULL) {
-                CLOGE2("m_sccCaptureSelector is NULL");
-                return INVALID_OPERATION;
-            }
+            bayerSelector = m_sccCaptureSelector;
+        }
+
+        if (bayerSelector == NULL) {
+            CLOGE2("bayerSelector is NULL. reprocessing(%d)", m_parameters->isReprocessing());
+            return INVALID_OPERATION;
         }
 
         if (0 <= t3acBuffer.index) {
@@ -6151,10 +6709,11 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
                     ret = frame->getDstBufferState(entity->getPipeId(), &bufferstate, factory->getNodeType(PIPE_3AC));
                     if (ret == NO_ERROR && bufferstate != ENTITY_BUFFER_STATE_ERROR) {
                         if (m_parameters->isUseYuvReprocessing() == false
-                            && m_parameters->isUsing3acForIspc() == true)
+                            && m_parameters->isUsing3acForIspc() == true
+                            && m_sccCaptureSelector != NULL)
                             ret = m_sccCaptureSelector->manageFrameHoldListForDynamicBayer(frame);
                         else
-                            ret = m_captureSelector->manageFrameHoldList(frame, entity->getPipeId(), false, factory->getNodeType(PIPE_3AC));
+                            ret = bayerSelector->manageFrameHoldList(frame, entity->getPipeId(), false, factory->getNodeType(PIPE_3AC));
 
                         if (ret < 0) {
                             CLOGE2("manageFrameHoldList fail");
@@ -6189,6 +6748,8 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
                 }
             }
         }
+        [[fallthrough]];
+    }
     case PIPE_SCP:
         ret = frame->getDstBuffer(entity->getPipeId(), &buffer, factory->getNodeType(PIPE_SCP));
         if (ret < 0) {
@@ -6216,7 +6777,7 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
             if (ret < 0)
                 CLOGE2("ERR(%s[%d]):m_handleIsChainDone fail, ret(%d)", ret);
 
-            m_captureStreamThread->run(PRIORITY_DEFAULT);
+            m_captureStreamThread->run("ExynosThread", PRIORITY_DEFAULT);
 #endif
         }
 
@@ -6283,6 +6844,9 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
             factory = m_frameFactory[FRAME_FACTORY_TYPE_CAPTURE_PREVIEW];
             factory->setOutputFrameQToPipe(m_pipeFrameDoneQ[PIPE_3AA], PIPE_3AA);
             factory->pushFrameToPipe(&frame, PIPE_3AA);
+
+            /* Prevent premature frame deletion: wait for 3AA to complete */
+            entityState = ENTITY_STATE_FRAME_DONE;
         }
 
         break;
@@ -6309,6 +6873,7 @@ status_t ExynosCamera3::m_handlePreviewFrame(ExynosCameraFrame *frame, int pipeI
         }
 
         /* break; *//* MCpipe case */
+        [[fallthrough]];
     default:
         CLOGE2("Invalid pipe ID");
         break;
@@ -6416,6 +6981,7 @@ bool ExynosCamera3::m_duplicateBufferThreadFunc(void)
     int bufIndex = -1;
 
     unsigned int completeBufferCount = 0;
+    unsigned int requiredDuplicateBufferCount = 0;
 
     ExynosCameraBufferManager *bufferMgr = NULL;
 
@@ -6487,6 +7053,10 @@ bool ExynosCamera3::m_duplicateBufferThreadFunc(void)
     if (newFrame->getFrameServiceBayer() == true)
         completeBufferCount --;
 
+    requiredDuplicateBufferCount = completeBufferCount;
+    if (newFrame->getFrameCapture() == true)
+        requiredDuplicateBufferCount++;
+
     CLOGV2("OutputBuffer(%d) CompleteBufferCount(%d) DuplicateBufferCount(%d) streamID(%d), extScaler(%d), frame: Count(%d), ServiceBayer(%d), Capture(%d) completeBufferCount(%d)",
         request->getNumOfOutputBuffer(),
         request->getCompleteBufferCount(),
@@ -6498,7 +7068,7 @@ bool ExynosCamera3::m_duplicateBufferThreadFunc(void)
         newFrame->getFrameCapture(),
         completeBufferCount);
 
-    if(completeBufferCount == (unsigned int)request->getDuplicateBufferCount()) {
+    if(requiredDuplicateBufferCount == (unsigned int)request->getDuplicateBufferCount()) {
         ret = newFrame->getSrcBuffer(dupBufferInfo.extScalerPipeID, &srcBuffer);
         if (srcBuffer.index >= 0) {
             CLOGV2("Internal Scp Buffer is returned index(%d)frameCount(%d)", srcBuffer.index, newFrame->getFrameCount());
@@ -7029,6 +7599,12 @@ status_t ExynosCamera3::m_setBuffers(void)
 
     int minBufferCount = 1;
     int maxBufferCount = 1;
+    bool mcscVraOtf = m_parameters->isMcscVraOtf();
+    ExynosCamera3FrameFactory *previewFactory = m_frameFactory[FRAME_FACTORY_TYPE_CAPTURE_PREVIEW];
+
+    if (previewFactory != NULL) {
+        mcscVraOtf = previewFactory->isMcscVraOtf();
+    }
 
     CLOGI2("alloc buffer - camera ID: %d", m_cameraId);
 
@@ -7068,12 +7644,17 @@ status_t ExynosCamera3::m_setBuffers(void)
 #endif
         planeCount  = 2;
 
-        /* TO DO : make num of buffers samely */
-        maxBufferCount =  NUM_BAYER_BUFFERS;
+        /*
+         * Non-OTF preview path needs more than the legacy front bayer default (2),
+         * otherwise frame prepare/startup drains the pool and FLITE starves.
+         */
+        maxBufferCount = NUM_SENSOR_BUFFERS;
+        if (maxBufferCount < 8)
+            maxBufferCount = 8;
 
         ret = m_allocBuffers(m_fliteBufferMgr, planeCount, planeSize, bytesPerLine, maxBufferCount, maxBufferCount, type, true, false);
         if (ret < 0) {
-            CLOGE2("ERR(%s[%d]):bayerBuffer m_allocBuffers(bufferCount=%d) fail", maxBufferCount);
+            CLOGE2("bayerBuffer m_allocBuffers(bufferCount=%d) fail", maxBufferCount);
             return ret;
         }
 #endif
@@ -7121,7 +7702,7 @@ status_t ExynosCamera3::m_setBuffers(void)
     }
 
     /* VRA buffers */
-    if (m_parameters->isMcscVraOtf() == false) {
+    if (mcscVraOtf == false) {
         int vraWidth = 0, vraHeight = 0;
         m_parameters->getHwVraInputSize(&vraWidth, &vraHeight);
 
@@ -7165,6 +7746,20 @@ status_t ExynosCamera3::m_setInternalScpBuffer(void)
 
     m_parameters->getHwPreviewSize(&hwPreviewW, &hwPreviewH);
     CLOGI2("HW Picture MAX width x height = %dx%d", hwPreviewW, hwPreviewH);
+
+    /*
+     * Bug 2 fix: the internal SCP buffer backs every frame produced by the
+     * ISP SCP node.  That node is now configured to the larger of hwPreview
+     * and hwPicture (see m_initPipes SCP fix).  The buffer allocation here
+     * must match, otherwise getCaptureBuffer() may overflow a too-small slab.
+     */
+    {
+        int hwPictureW = 0, hwPictureH = 0;
+        m_parameters->getHwPictureSize(&hwPictureW, &hwPictureH);
+        if (hwPictureW > hwPreviewW) hwPreviewW = hwPictureW;
+        if (hwPictureH > hwPreviewH) hwPreviewH = hwPictureH;
+        CLOGI2("SCP buffer size (after max with picture): %dx%d", hwPreviewW, hwPreviewH);
+    }
 
     bytesPerLine[0] = 0;
     planeSize[0] = ALIGN_UP(hwPreviewW, GSCALER_IMG_ALIGN) * ALIGN_UP(hwPreviewH, GSCALER_IMG_ALIGN);
@@ -7320,17 +7915,22 @@ status_t ExynosCamera3::m_pushResult(uint32_t frameCount, struct camera2_shot_ex
     return ret;
 }
 
-status_t ExynosCamera3::m_pushJpegResult(ExynosCameraFrame *frame, int size, ExynosCameraBuffer *buffer)
+status_t ExynosCamera3::m_pushJpegResult(ExynosCameraFrame *frame, int size, ExynosCameraBuffer *buffer, camera3_buffer_status_t bufferStatus)
 {
     status_t ret = NO_ERROR;
     ExynosCameraStream *stream = NULL;
     camera3_stream_buffer_t streamBuffer;
-    camera3_stream_buffer_t *output_buffers;
     ResultRequest resultRequest = NULL;
     ExynosCameraRequest *request = NULL;
-    camera3_capture_result_t requestResult;
-
     ExynosCameraBufferManager *bufferMgr = NULL;
+    const camera3_stream_buffer_t *bufferList = NULL;
+    uint32_t outputBufferCount = 0;
+    int streamId = -1;
+
+    if (frame == NULL) {
+        CLOGE2("frame is NULL");
+        return BAD_VALUE;
+    }
 
     ret = m_streamManager->getStream(HAL_STREAM_ID_JPEG, &stream);
     if (ret != NO_ERROR) {
@@ -7355,22 +7955,95 @@ status_t ExynosCamera3::m_pushJpegResult(ExynosCameraFrame *frame, int size, Exy
         return ret;
     }
 
-    ret = bufferMgr->getHandleByIndex(&streamBuffer.buffer, buffer->index);
-    if (ret != NO_ERROR) {
-        CLOGE2("Failed to getHandleByIndex. bufferIndex %d", buffer->index);
-        return ret;
+    streamBuffer.buffer = NULL;
+    if (buffer != NULL && buffer->index >= 0) {
+        ret = bufferMgr->getHandleByIndex(&streamBuffer.buffer, buffer->index);
+        if (ret != NO_ERROR) {
+            CLOGW2("Failed to getHandleByIndex. bufferIndex %d ret %d", buffer->index, ret);
+        }
     }
 
-    streamBuffer.status = CAMERA3_BUFFER_STATUS_OK;
+    request = m_requestMgr->getServiceRequest(frame->getFrameCount());
+    if (request == NULL) {
+        CLOGE2("request is NULL. frameCount %d", frame->getFrameCount());
+        return BAD_VALUE;
+    }
+
+    if (streamBuffer.buffer == NULL) {
+        outputBufferCount = request->getNumOfOutputBuffer();
+        bufferList = request->getOutputBuffers();
+
+        for (uint32_t index = 0; index < outputBufferCount; index++) {
+            ExynosCameraStream *requestStream = static_cast<ExynosCameraStream *>(bufferList[index].stream->priv);
+            if (requestStream == NULL)
+                continue;
+
+            requestStream->getID(&streamId);
+            if ((streamId % HAL_STREAM_ID_MAX) == HAL_STREAM_ID_JPEG) {
+                streamBuffer.buffer = bufferList[index].buffer;
+                break;
+            }
+        }
+
+        if (streamBuffer.buffer == NULL) {
+            CLOGE2("Failed to find JPEG output buffer from request. frameCount %d", frame->getFrameCount());
+            return BAD_VALUE;
+        }
+    }
+
+    streamBuffer.status = bufferStatus;
     streamBuffer.acquire_fence = -1;
     streamBuffer.release_fence = -1;
 
-    camera3_jpeg_blob_t jpeg_blob;
-    jpeg_blob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
-    jpeg_blob.jpeg_size = size;
-    memcpy(buffer->addr[0]+buffer->size[0]-sizeof(camera3_jpeg_blob_t), &jpeg_blob, sizeof(camera3_jpeg_blob_t));
+    if (bufferStatus == CAMERA3_BUFFER_STATUS_OK) {
+        if (buffer == NULL || buffer->addr[0] == NULL || buffer->size[0] <= (int)sizeof(camera3_jpeg_blob_t)) {
+            CLOGW2("Invalid JPEG buffer for blob. frameCount %d index %d size %d",
+                    frame->getFrameCount(), (buffer != NULL ? buffer->index : -1), (buffer != NULL ? buffer->size[0] : -1));
+            streamBuffer.status = CAMERA3_BUFFER_STATUS_ERROR;
+            size = 0;
+        } else {
+            camera3_jpeg_blob_t jpeg_blob;
+            jpeg_blob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
+            jpeg_blob.jpeg_size = size;
 
-    request = m_requestMgr->getServiceRequest(frame->getFrameCount());
+            /*
+             * Android Camera3Device.cpp scales the JPEG blob buffer size based on
+             * the requested picture size vs the max picture size:
+             *   jpegBufSize = scaleFactor * (maxJpegBufSize - kMinJpegBufSize) + kMinJpegBufSize
+             * where kMinJpegBufSize = 256*1024 + sizeof(camera3_jpeg_blob_t).
+             * The blob header MUST be placed at the very end of this service buffer,
+             * otherwise fixUpHidlJpegBlobHeader will not find it (blob_id=0 error).
+             */
+            int pictureStreamW = (int)streamBuffer.stream->width;
+            int pictureStreamH = (int)streamBuffer.stream->height;
+            int maxPicW = 0, maxPicH = 0;
+            m_parameters->getMaxPictureSize(&maxPicW, &maxPicH);
+            const ssize_t kMinJpegBufSize = (ssize_t)(256 * 1024) + (ssize_t)sizeof(camera3_jpeg_blob_t);
+            const ssize_t maxJpegBufSize  = (ssize_t)maxPicW * (ssize_t)maxPicH * 2;
+            ssize_t jpegServiceBufSize    = maxJpegBufSize;
+
+            if (maxPicW > 0 && maxPicH > 0 &&
+                !(pictureStreamW == maxPicW && pictureStreamH == maxPicH)) {
+                float sf = ((float)(pictureStreamW * pictureStreamH)) /
+                           ((float)(maxPicW * maxPicH));
+                jpegServiceBufSize = (ssize_t)(sf * (float)(maxJpegBufSize - kMinJpegBufSize))
+                                     + kMinJpegBufSize;
+                if (jpegServiceBufSize > maxJpegBufSize) jpegServiceBufSize = maxJpegBufSize;
+                if (jpegServiceBufSize < kMinJpegBufSize) jpegServiceBufSize = kMinJpegBufSize;
+                /* Round up to 2-byte boundary (matches Android framework rounding) */
+                jpegServiceBufSize = (jpegServiceBufSize + 1) & ~(ssize_t)1;
+            }
+
+            CLOGD2("JPEG blob: stream %dx%d maxPic %dx%d serviceBufSize %zd halBufSize %d",
+                   pictureStreamW, pictureStreamH, maxPicW, maxPicH,
+                   jpegServiceBufSize, buffer->size[0]);
+
+            memcpy(buffer->addr[0] + buffer->size[0] - sizeof(camera3_jpeg_blob_t),
+                   &jpeg_blob, sizeof(camera3_jpeg_blob_t));
+        }
+    } else {
+        size = 0;
+    }
 
 #if !defined(ENABLE_FULL_FRAME)
     /* try to notify if notify callback was not called in same framecount */
@@ -7393,8 +8066,8 @@ status_t ExynosCamera3::m_pushJpegResult(ExynosCameraFrame *frame, int size, Exy
     /* update jpeg size */
     request->setResultMeta(setting);
 
-    CLOGD2("Set JPEG result Done. frameCount %d request->Key %d",
-        frame->getFrameCount(), request->getKey());
+    CLOGD2("Set JPEG result Done. frameCount %d request->Key %d status %d size %d",
+            frame->getFrameCount(), request->getKey(), streamBuffer.status, size);
 
     resultRequest = m_requestMgr->createResultRequest(frame->getFrameCount(), EXYNOS_REQUEST_RESULT::CALLBACK_BUFFER_ONLY, NULL, NULL);
     resultRequest->pushStreamBuffer(&streamBuffer);
@@ -7539,6 +8212,7 @@ status_t ExynosCamera3::m_setReprocessingBuffer(void)
             planeCount      = 3;
             planeSize[0]    = maxThumbnailW * maxThumbnailH;
             planeSize[1]    = maxThumbnailW * maxThumbnailH / 2;
+            [[fallthrough]];
         case V4L2_PIX_FMT_NV21:
         default:
             planeCount      = 2;
@@ -7785,6 +8459,11 @@ bool ExynosCamera3::m_internalFrameThreadFunc(void)
         return false;
     }
 
+    if (m_flushFlag == true) {
+        CLOGI2("m_flushFlag(%d)", m_flushFlag);
+        return false;
+    }
+
     CLOGV2("handle internal frame : previewStream frameCnt(%d) (%d)", newFrame->getFrameCount(), newFrame->getFrameType());
 
     /* 2. Redirection for the normal frame */
@@ -7799,7 +8478,7 @@ bool ExynosCamera3::m_internalFrameThreadFunc(void)
 
     if (ret < 0) {
         CLOGE2("handle preview frame fail");
-        return ret;
+        return false;
     }
 
     if (newFrame->isComplete() == true/* && newFrame->getFrameCapture() == false */) {
@@ -7898,7 +8577,7 @@ status_t ExynosCamera3::m_handleInternalFrame(ExynosCameraFrame *frame)
     CLOGV2("handle internal frame : previewStream frameCnt(%d) entityID(%d)", frame->getFrameCount(), entity->getPipeId());
 
     switch(entity->getPipeId()) {
-    case PIPE_3AA:
+    case PIPE_3AA: {
         /* Notify ShotDone to mainThread */
         framecount = frame->getFrameCount();
         m_shotDoneQ->pushProcessQ(&framecount);
@@ -7930,6 +8609,8 @@ status_t ExynosCamera3::m_handleInternalFrame(ExynosCameraFrame *frame)
         frame->setMetaDataEnable(true);
 
         t3acBuffer.index = -1;
+        ExynosCameraBuffer scpBuffer;
+        scpBuffer.index = -1;
 
         if (frame->getRequest(PIPE_3AC) == true) {
             ret = frame->getDstBuffer(entity->getPipeId(), &t3acBuffer, factory->getNodeType(PIPE_3AC));
@@ -7938,16 +8619,16 @@ status_t ExynosCamera3::m_handleInternalFrame(ExynosCameraFrame *frame)
             }
         }
 
+        ExynosCameraFrameSelector *bayerSelector = NULL;
         if (m_parameters->isReprocessing() == true) {
-            if (m_captureSelector == NULL) {
-                CLOGE2("m_captureSelector is NULL");
-                return INVALID_OPERATION;
-            }
+            bayerSelector = m_captureSelector;
         } else {
-            if (m_sccCaptureSelector == NULL) {
-                CLOGE2("m_sccCaptureSelector is NULL");
-                return INVALID_OPERATION;
-            }
+            bayerSelector = m_sccCaptureSelector;
+        }
+
+        if (bayerSelector == NULL) {
+            CLOGE2("bayerSelector is NULL. reprocessing(%d)", m_parameters->isReprocessing());
+            return INVALID_OPERATION;
         }
 
         if (0 <= t3acBuffer.index) {
@@ -7968,10 +8649,11 @@ status_t ExynosCamera3::m_handleInternalFrame(ExynosCameraFrame *frame)
                     ret = frame->getDstBufferState(entity->getPipeId(), &bufferstate, factory->getNodeType(PIPE_3AC));
                     if (ret == NO_ERROR && bufferstate != ENTITY_BUFFER_STATE_ERROR) {
                         if (m_parameters->isUseYuvReprocessing() == false
-                            && m_parameters->isUsing3acForIspc() == true)
+                            && m_parameters->isUsing3acForIspc() == true
+                            && m_sccCaptureSelector != NULL)
                             ret = m_sccCaptureSelector->manageFrameHoldListForDynamicBayer(frame);
                         else
-                            ret = m_captureSelector->manageFrameHoldList(frame, entity->getPipeId(), false, factory->getNodeType(PIPE_3AC));
+                            ret = bayerSelector->manageFrameHoldList(frame, entity->getPipeId(), false, factory->getNodeType(PIPE_3AC));
 
                         if (ret < 0) {
                             CLOGE2("manageFrameHoldList fail");
@@ -8007,7 +8689,25 @@ status_t ExynosCamera3::m_handleInternalFrame(ExynosCameraFrame *frame)
             }
         }
 
+        if (frame->getRequest(PIPE_SCP) == true) {
+            ret = frame->getDstBuffer(entity->getPipeId(), &scpBuffer, factory->getNodeType(PIPE_SCP));
+            if (ret == NO_ERROR && scpBuffer.index >= 0) {
+                if (m_internalScpBufferMgr == NULL) {
+                    CLOGW("WARN(%s[%d]):m_internalScpBufferMgr is NULL. frameCount(%d)",
+                            __FUNCTION__, __LINE__, frame->getFrameCount());
+                    ret = INVALID_OPERATION;
+                } else {
+                    ret = m_putBuffers(m_internalScpBufferMgr, scpBuffer.index);
+                }
+                if (ret != NO_ERROR) {
+                    CLOGW("WARN(%s[%d]):Failed to return internal SCP buffer(%d), ret(%d)",
+                            __FUNCTION__, __LINE__, scpBuffer.index, ret);
+                }
+            }
+        }
+
         break;
+    }
     case PIPE_VRA:
         ret = frame->getDstBuffer(entity->getPipeId(), &buffer);
         if (ret != NO_ERROR) {

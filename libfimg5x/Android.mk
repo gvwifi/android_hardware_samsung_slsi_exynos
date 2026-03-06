@@ -24,13 +24,10 @@ LOCAL_SRC_FILES:= \
 	FimgExynos5.cpp
 
 LOCAL_C_INCLUDES += \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(LOCAL_PATH)/../include \
 	hardware/samsung_slsi/$(TARGET_SOC)/include \
 	hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include
-
-LOCAL_ADDITIONAL_DEPENDENCIES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr
 
 LOCAL_SHARED_LIBRARIES:= liblog libutils libbinder
 

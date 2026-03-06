@@ -73,7 +73,6 @@ class ExynosJpegEncoder {
 
     unsigned int m_uiState;
 
-    int m_nQFactor;
     int m_nWidth;
     int m_nHeight;
     int m_v4l2Format;
@@ -92,6 +91,11 @@ protected:
     CHWJpegCompressor &GetCompressor() { return m_hwjpeg; }
     unsigned int GetHWDelay() { return m_hwjpeg.GetHWDelay(); }
 
+    /* Quality factor set by setQuality(int). 0 = never explicitly set.
+     * Accessible to derived classes (e.g. ExynosJpegEncoderForCamera) for
+     * post-processing (e.g. inserting DQT tables into the output stream). */
+    int m_nQFactor;
+
     void SetState(unsigned int state) { m_uiState |= state; }
     void ClearState(unsigned int state) { m_uiState &= ~state; }
     bool TestState(unsigned int state) { return (m_uiState & state) == state; }
@@ -101,7 +105,8 @@ protected:
 public:
     ExynosJpegEncoder(): m_hwjpeg(),
           m_iInBufType(JPEG_BUF_TYPE_USER_PTR), m_iOutBufType(JPEG_BUF_TYPE_USER_PTR), m_uiState(0),
-          m_nQFactor(0), m_nWidth(0), m_nHeight(0), m_v4l2Format(0), m_jpegFormat(0), m_nStreamSize(0)
+          m_nWidth(0), m_nHeight(0), m_v4l2Format(0), m_jpegFormat(0), m_nStreamSize(0),
+          m_nQFactor(0)
     {
         /* To detect setInBuf() call without format setting */
         SetState(STATE_SIZE_CHANGED | STATE_PIXFMT_CHANGED);

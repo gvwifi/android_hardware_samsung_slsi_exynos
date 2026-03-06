@@ -20,8 +20,10 @@ LOCAL_SHARED_LIBRARIES := liblog libion libutils libcutils libexynosutils \
 			  libsync libexynosv4l2 libhwcutils libexynosdisplay \
 			  libmpp
 
+LOCAL_HEADER_LIBRARIES += libhardware_headers gl_headers
+
 LOCAL_C_INCLUDES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/include \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include \
 	$(LOCAL_PATH)/../include \
@@ -39,15 +41,13 @@ else
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libdisplay
 endif
 
-LOCAL_ADDITIONAL_DEPENDENCIES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr
-
 LOCAL_SRC_FILES := \
 	ExynosExternalDisplay.cpp
 
 include $(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/libhdmimodule/Android.mk
 
 LOCAL_MODULE := libhdmi
+LOCAL_VENDOR_MODULE := true
 
 include $(TOP)/hardware/samsung_slsi/exynos/BoardConfigCFlags.mk
 include $(BUILD_SHARED_LIBRARY)

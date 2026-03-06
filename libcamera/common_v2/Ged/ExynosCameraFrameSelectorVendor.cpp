@@ -51,6 +51,17 @@ status_t ExynosCameraFrameSelector::release(void)
 status_t ExynosCameraFrameSelector::manageFrameHoldList(ExynosCameraFrame *frame, int pipeID, bool isSrc, int32_t dstPos)
 {
     int ret = 0;
+
+    if (frame == NULL) {
+        ALOGE("ERR(%s[%d]):frame is NULL", __FUNCTION__, __LINE__);
+        return BAD_VALUE;
+    }
+
+    if (m_parameters == NULL) {
+        ALOGE("ERR(%s[%d]):m_parameters is NULL", __FUNCTION__, __LINE__);
+        return INVALID_OPERATION;
+    }
+
 #ifdef USE_FRAME_REFERENCE_COUNT
     frame->incRef();
 #endif

@@ -19,7 +19,7 @@
 
 #include <system/audio.h>
 
-#define RIL_CLIENT_LIBPATH "/system/lib/libsmiril-audio.so"
+#define RIL_CLIENT_LIBPATH "/system/vendor/lib/libsmiril-audio.so"
 
 
 /* Syncup with RIL Audio Client */

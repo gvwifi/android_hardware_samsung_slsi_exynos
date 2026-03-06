@@ -173,3 +173,9 @@ endif
 ifeq ($(BOARD_USES_DECON_64BIT_ADDRESS), true)
 	LOCAL_CFLAGS += -DUSES_DECON_64BIT_ADDRESS
 endif
+
+# Provide missing platform camera headers previously exported by libcamera_client
+LOCAL_C_INCLUDES += $(TOP)/frameworks/av/camera/include
+
+# Provide Exynos-specific V4L2 uAPI kernel headers (videodev2.h, v4l2-controls.h)
+LOCAL_C_INCLUDES += $(TOP)/hardware/samsung_slsi/exynos/kernel-headers

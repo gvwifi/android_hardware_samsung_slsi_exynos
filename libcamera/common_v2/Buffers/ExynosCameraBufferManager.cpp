@@ -51,6 +51,7 @@ ExynosCameraBufferManager *ExynosCameraBufferManager::createBufferManager(buffer
         break;
     case BUFFER_MANAGER_INVALID_TYPE:
         ALOGE("ERR(%s[%d]):Unknown bufferManager type(%d)", __FUNCTION__, __LINE__, (int)type);
+        [[fallthrough]];
     default:
         break;
     }
@@ -244,7 +245,7 @@ status_t ExynosCameraBufferManager::alloc(void)
 
     if (m_allocMode == BUFFER_MANAGER_ALLOCATION_SILENT) {
         /* run the allocationThread */
-        m_allocationThread->run(PRIORITY_DEFAULT);
+        m_allocationThread->run("ExynosThread", PRIORITY_DEFAULT);
         CLOGI("INFO(%s[%d]):allocationThread is started", __FUNCTION__, __LINE__);
     }
 
@@ -1925,7 +1926,7 @@ status_t GrallocExynosCameraBufferManager::m_alloc(int bIndex, int eIndex)
     }
 
 #ifdef USE_GRALLOC_BUFFER_COLLECTOR
-    m_bufferCollector->run();
+    m_bufferCollector->run("bufCollector");
 #endif
 #ifdef EXYNOS_CAMERA_BUFFER_TRACE
     CLOGI("INFO(%s[%d]):before exit m_alloc m_dequeuedBufCount=%d, m_minUndequeuedBufCount=%d",
@@ -2590,6 +2591,7 @@ bool GrallocExynosCameraBufferManager::m_bufferCollectorThreadFunc(void)
                 m_buffer[bufferIndex].fd[1]   = priv_handle->fd1;
                 m_buffer[bufferIndex].addr[1] = (char *)bufferAddr[1];
                 /* no break; */
+                [[fallthrough]];
             case 2:
                 m_buffer[bufferIndex].fd[0]   = priv_handle->fd;
                 m_buffer[bufferIndex].addr[0] = (char *)bufferAddr[0];
@@ -2605,10 +2607,12 @@ bool GrallocExynosCameraBufferManager::m_bufferCollectorThreadFunc(void)
                 m_buffer[bufferIndex].fd[2]   = priv_handle->fd2;
                 m_buffer[bufferIndex].addr[2] = (char *)bufferAddr[2];
                 /* no break; */
+                [[fallthrough]];
             case 2:
                 m_buffer[bufferIndex].fd[1]   = priv_handle->fd1;
                 m_buffer[bufferIndex].addr[1] = (char *)bufferAddr[1];
                 /* no break; */
+                [[fallthrough]];
             case 1:
                 m_buffer[bufferIndex].fd[0]   = priv_handle->fd;
                 m_buffer[bufferIndex].addr[0] = (char *)bufferAddr[0];
@@ -3105,8 +3109,10 @@ status_t ServiceExynosCameraBufferManager::m_compareFdOfBufferHandle(const buffe
         /* Compare each plane's DMA fd */
         case 3:
             fdCmp = fdCmp && (exynosBuf->fd[2] == privHandle->fd2);
+            [[fallthrough]];
         case 2:
             fdCmp = fdCmp && (exynosBuf->fd[1] == privHandle->fd1);
+            [[fallthrough]];
         case 1:
             fdCmp = fdCmp && (exynosBuf->fd[0] == privHandle->fd);
             break;

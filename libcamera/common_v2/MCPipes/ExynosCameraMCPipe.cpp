@@ -27,6 +27,50 @@ namespace android {
 Mutex ExynosCameraMCPipe::g_serializationLock;
 #endif
 
+/*
+ * Kernel FIMC-IS 3AA shot path on this target expects the legacy HAL3.2
+ * metadata ABI (camera2_shot_ext == 30000 bytes).
+ */
+typedef char verify_camera2_shot_ext_size[(sizeof(struct camera2_shot_ext) == 30000) ? 1 : -1];
+typedef char verify_camera2_shot_size[(sizeof(struct camera2_shot) == 29624) ? 1 : -1];
+
+static inline struct camera2_shot_ext *m_getShotExtFromBuffer(ExynosCameraBuffer *buffer)
+{
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    if (buffer->planeCount > 0) {
+        int metaPlaneIndex = buffer->planeCount - 1;
+        if (metaPlaneIndex >= 0
+            && metaPlaneIndex < EXYNOS_CAMERA_BUFFER_MAX_PLANES
+            && buffer->addr[metaPlaneIndex] != NULL) {
+            return reinterpret_cast<struct camera2_shot_ext *>(buffer->addr[metaPlaneIndex]);
+        }
+    }
+
+    /*
+     * Some legacy paths can carry a stale planeCount while still wiring metadata
+     * in plane[1]. Keep a strict fallback order to avoid writing metadata to NULL.
+     */
+    if (buffer->addr[1] != NULL) {
+        return reinterpret_cast<struct camera2_shot_ext *>(buffer->addr[1]);
+    }
+
+    if (buffer->addr[0] != NULL) {
+        return reinterpret_cast<struct camera2_shot_ext *>(buffer->addr[0]);
+    }
+
+    return NULL;
+}
+
+static inline void m_stampShotMagic(struct camera2_shot_ext *shot_ext)
+{
+    if (shot_ext != NULL) {
+        shot_ext->shot.magicNumber = SHOT_MAGIC_NUMBER;
+    }
+}
+
 ExynosCameraMCPipe::~ExynosCameraMCPipe()
 {
     this->destroy();
@@ -86,6 +130,11 @@ status_t ExynosCameraMCPipe::destroy(void)
 {
     CLOGD("DEBUG(%s[%d])", __FUNCTION__, __LINE__);
     status_t ret = NO_ERROR;
+
+    /* Release all running-frame references before tearing nodes down. */
+    m_clearRunningFrameList(true);
+
+    m_flagTryStop = true;
 
     for (int i = (MAX_NODE - 1); i >= OUTPUT_NODE; i--) {
         if (m_node[i] != NULL) {
@@ -196,6 +245,9 @@ status_t ExynosCameraMCPipe::setupPipe(camera_pipe_info_t *pipeInfos, int32_t *s
         return BAD_VALUE;
     }
 
+    /* setupPipe can be called after error recovery; reset all stale slots. */
+    m_clearRunningFrameList(true);
+
     for (int i = OUTPUT_NODE; i < MAX_NODE; i++) {
         result = getPipeId((enum NODE_TYPE)i);
         if (0 <= result) {
@@ -215,10 +267,6 @@ status_t ExynosCameraMCPipe::setupPipe(camera_pipe_info_t *pipeInfos, int32_t *s
             }
         }
 
-        for (uint32_t j = 0; j < m_numBuffers[i]; j++) {
-            m_runningFrameList[i][j] = NULL;
-        }
-        m_numOfRunningFrame[i] = 0;
     }
 
     m_prepareBufferCount = m_exynosconfig->current->pipeInfo.prepare[getPipeId()];
@@ -280,11 +328,13 @@ status_t ExynosCameraMCPipe::stop(void)
 {
     CLOGD("DEBUG(%s[%d])", __FUNCTION__, __LINE__);
     status_t ret = NO_ERROR;
+    status_t stopNodeRet = NO_ERROR;
 
-    ret = m_stopNode();
-    if (ret != NO_ERROR) {
-        CLOGE("ERR(%s[%d]):m_stopNode() fail, ret(%d)", __FUNCTION__, __LINE__, ret);
-        return ret;
+    m_flagTryStop = true;
+
+    stopNodeRet = m_stopNode();
+    if (stopNodeRet != NO_ERROR) {
+        CLOGE("ERR(%s[%d]):m_stopNode() fail, ret(%d)", __FUNCTION__, __LINE__, stopNodeRet);
     }
 
     m_putBufferThread->requestExitAndWait();
@@ -303,11 +353,9 @@ status_t ExynosCameraMCPipe::stop(void)
     }
 #endif
 
+    m_clearRunningFrameList(true);
+
     for (int i = OUTPUT_NODE; i < MAX_NODE; i++) {
-        for (uint32_t j = 0; j < m_numBuffers[i]; j++) {
-            m_runningFrameList[i][j] = NULL;
-        }
-        m_numOfRunningFrame[i] = 0;
         m_skipBuffer[i].index = -2;
         m_skipPutBuffer[i] = false;
 
@@ -320,6 +368,9 @@ status_t ExynosCameraMCPipe::stop(void)
     m_flagTryStop = false;
 
     CLOGI("INFO(%s[%d]):stop() is succeed, Pipe(%d)", __FUNCTION__, __LINE__, getPipeId());
+
+    if (stopNodeRet != NO_ERROR)
+        ret = stopNodeRet;
 
     return ret;
 }
@@ -339,8 +390,8 @@ status_t ExynosCameraMCPipe::startThread(void)
         return INVALID_OPERATION;
     }
 
-    m_putBufferThread->run(PRIORITY_URGENT_DISPLAY);
-    m_getBufferThread->run(PRIORITY_URGENT_DISPLAY);
+    m_putBufferThread->run("ExynosThread", PRIORITY_URGENT_DISPLAY);
+    m_getBufferThread->run("ExynosThread", PRIORITY_URGENT_DISPLAY);
 
     CLOGI("INFO(%s[%d]):startThread is succeed, Pipe(%d)", __FUNCTION__, __LINE__, getPipeId());
 
@@ -724,16 +775,17 @@ status_t ExynosCameraMCPipe::instantOnQbuf(ExynosCameraFrame **frame, BUFFER_POS
         return OK;
     }
 
-    if (m_runningFrameList[OUTPUT_NODE][newBuffer.index] != NULL) {
+    if (m_peekRunningFrame(OUTPUT_NODE, newBuffer.index) != NULL) {
         CLOGE("ERR(%s):new buffer is invalid, we already get buffer index(%d), newFrame->frameCount(%d)",
             __FUNCTION__, newBuffer.index, newFrame->getFrameCount());
         return BAD_VALUE;
     }
 
-    camera2_shot_ext *shot_ext = (struct camera2_shot_ext *)(newBuffer.addr[newBuffer.planeCount - 1]);
+    camera2_shot_ext *shot_ext = m_getShotExtFromBuffer(&newBuffer);
 
     if (shot_ext != NULL) {
         newFrame->getMetaData(shot_ext);
+        m_stampShotMagic(shot_ext);
         m_parameters->duplicateCtrlMetadata((void *)shot_ext);
         m_activityControl->activityBeforeExecFunc(getPipeId(), (void *)&newBuffer);
 
@@ -817,6 +869,10 @@ status_t ExynosCameraMCPipe::instantOnQbuf(ExynosCameraFrame **frame, BUFFER_POS
                 }
             }
         }
+    } else {
+        CLOGE("ERR(%s[%d]):metadata address fail. frameCount(%d), buffer.index(%d), planeCount(%d)",
+                __FUNCTION__, __LINE__, newFrame->getFrameCount(), newBuffer.index, newBuffer.planeCount);
+        return BAD_VALUE;
     }
     ret = m_mainNode->putBuffer(&newBuffer);
     if (ret < 0) {
@@ -831,9 +887,12 @@ status_t ExynosCameraMCPipe::instantOnQbuf(ExynosCameraFrame **frame, BUFFER_POS
         return ret;
     }
 
-    m_runningFrameList[OUTPUT_NODE][newBuffer.index] = newFrame;
-
-    m_numOfRunningFrame[OUTPUT_NODE]++;
+    ret = m_storeRunningFrame(OUTPUT_NODE, newBuffer.index, newFrame);
+    if (ret != NO_ERROR) {
+        CLOGE("ERR(%s):Failed to store running frame, index(%d), frameCount(%d), ret(%d)",
+                __FUNCTION__, newBuffer.index, newFrame->getFrameCount(), ret);
+        return ret;
+    }
 
     *frame = newFrame;
 
@@ -881,7 +940,7 @@ status_t ExynosCameraMCPipe::instantOnDQbuf(ExynosCameraFrame **frame, __unused 
         return BAD_VALUE;
     }
 
-    curFrame = m_runningFrameList[OUTPUT_NODE][curBuffer.index];
+    curFrame = m_peekRunningFrame(OUTPUT_NODE, curBuffer.index);
 
     if (curFrame == NULL) {
         CLOGE("ERR(%s):Unknown buffer, frame is NULL", __FUNCTION__);
@@ -1230,6 +1289,7 @@ status_t ExynosCameraMCPipe::setStopFlag(void)
 int ExynosCameraMCPipe::getRunningFrameCount(void)
 {
     int runningFrameCount = 0;
+    Mutex::Autolock lock(m_pipeframeLock);
 
     for (uint32_t i = 0; i < m_numBuffers[OUTPUT_NODE]; i++) {
         if (m_runningFrameList[OUTPUT_NODE][i] != NULL) {
@@ -1543,6 +1603,11 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
         return BAD_VALUE;
     }
 
+    if (m_flagTryStop == true) {
+        CLOGW("WARN(%s[%d]):drop frame while stopping pipe", __FUNCTION__, __LINE__);
+        return INVALID_OPERATION;
+    }
+
     if (newFrame->getFrameState() == FRAME_STATE_SKIPPED
         || newFrame->getFrameState() == FRAME_STATE_INVALID) {
         if (newFrame->getFrameType() == FRAME_TYPE_INTERNAL) {
@@ -1613,7 +1678,7 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
             }
 
             if (bufferIndex[i] < 0
-                || m_runningFrameList[i][(bufferIndex[i])] != NULL) {
+                || m_peekRunningFrame((enum NODE_TYPE)i, bufferIndex[i]) != NULL) {
                 CLOGE("ERR(%s[%d]):New buffer is invalid, we already get buffer, index(%d), frameCount(%d)",
                         __FUNCTION__, __LINE__, bufferIndex[i], newFrame->getFrameCount());
                 newFrame->setRequest(pipeId, false);
@@ -1674,8 +1739,26 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
     }
 
     if (captureNodeCount == 0) {
-        CLOGW("WRN(%s[%d]):Capture node putbuffer is Zero, frameCount(%d)",
-                __FUNCTION__, __LINE__, newFrame->getFrameCount());
+        bool req3ac = newFrame->getRequest(PIPE_3AC);
+        bool reqScp = newFrame->getRequest(PIPE_SCP);
+        bool reqIspc = newFrame->getRequest(PIPE_ISPC);
+        int node3ac = -1;
+        int nodeScp = -1;
+        int nodeIspc = -1;
+
+        for (int i = OUTPUT_NODE + 1; i < OTF_NODE_BASE; i++) {
+            int iPipeId = getPipeId((enum NODE_TYPE)i);
+            if (iPipeId == PIPE_3AC)
+                node3ac = i;
+            else if (iPipeId == PIPE_SCP)
+                nodeScp = i;
+            else if (iPipeId == PIPE_ISPC)
+                nodeIspc = i;
+        }
+
+        CLOGW("WRN(%s[%d]):Capture node putbuffer is Zero, frameCount(%d), req3ac(%d), reqScp(%d), reqIspc(%d), node3ac(%d), nodeScp(%d), nodeIspc(%d)",
+                __FUNCTION__, __LINE__, newFrame->getFrameCount(),
+                req3ac, reqScp, reqIspc, node3ac, nodeScp, nodeIspc);
         /* Comment out: 3AA and ISP must running, because it save stat and refered next frame.
          *              So, put SRC buffer to output node when DST buffers all empty(zero).
          */
@@ -1692,7 +1775,7 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
             goto CLEAN_FRAME;
         }
 
-        if (m_runningFrameList[OUTPUT_NODE][(buffer[OUTPUT_NODE].index)] != NULL) {
+        if (m_peekRunningFrame(OUTPUT_NODE, buffer[OUTPUT_NODE].index) != NULL) {
             if ( (m_parameters->isReprocessing() == true)
                  && (m_parameters->getUsePureBayerReprocessing() == false)  /* if Dirty bayer reprocessing */
                  && (newFrame->getFrameType() == FRAME_TYPE_INTERNAL)
@@ -1717,6 +1800,11 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
         if (ret != NO_ERROR) {
             CLOGW("WARN(%s[%d]):Update metadata fail, frameCount(%d), ret(%d)",
                     __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
+            if (getPipeId() == PIPE_3AA) {
+                CLOGE("ERR(%s[%d]):Abort qbuf on PIPE_3AA due to invalid shot metadata. frameCount(%d), ret(%d)",
+                        __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
+                goto CLEAN_FRAME;
+            }
         }
 
     /* 6. Put output buffer(SrcBuffer) to node */
@@ -1728,14 +1816,12 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
             goto CLEAN_FRAME;
         }
 
-        ret = newFrame->setSrcBufferState(getPipeId(OUTPUT_NODE), ENTITY_BUFFER_STATE_PROCESSING);
+        ret = m_storeRunningFrame(OUTPUT_NODE, buffer[OUTPUT_NODE].index, newFrame);
         if (ret != NO_ERROR) {
-            CLOGE("ERR(%s[%d]):setSrcBuffer state fail, frameCount(%d), ret(%d)",
-                    __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
+            CLOGE("ERR(%s[%d]):Failed to store running frame, node(%d), index(%d), frameCount(%d), ret(%d)",
+                    __FUNCTION__, __LINE__, OUTPUT_NODE, buffer[OUTPUT_NODE].index, newFrame->getFrameCount(), ret);
+            goto CLEAN_FRAME;
         }
-
-        m_runningFrameList[OUTPUT_NODE][(buffer[OUTPUT_NODE].index)] = newFrame;
-        m_numOfRunningFrame[OUTPUT_NODE]++;
 
     /* 7. Link capture node buffer(DstBuffer) to frame */
         for (int i = (OTF_NODE_BASE - 1); i > OUTPUT_NODE; i--) {
@@ -1751,13 +1837,6 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
 
             if (m_node[i] != NULL
                 && newFrame->getRequest(pipeId) == true) {
-                /* HACK: Should change ExynosCamera, Frame */
-                ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_REQUESTED, i);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
-                            __FUNCTION__, __LINE__, pipeId, newFrame->getFrameCount(), ret);
-                }
-
                 if (m_skipPutBuffer[i] == true) {
                     buffer[i] = m_skipBuffer[i];
                     bufferIndex[i] = buffer[i].index;
@@ -1777,16 +1856,32 @@ status_t ExynosCameraMCPipe::m_putBuffer(void)
                     }
 
                     newFrame->setRequest(pipeId, false);
+                    m_skipPutBuffer[i] = false;
+                    m_skipBuffer[i].index = -2;
+                    bufferIndex[i] = -2;
+                    continue;
                 }
 
-                ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_PROCESSING, i);
+                ret = m_storeRunningFrame((enum NODE_TYPE)i, bufferIndex[i], newFrame);
                 if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
-                            __FUNCTION__, __LINE__, getPipeId(), newFrame->getFrameCount(), ret);
+                    CLOGE("ERR(%s[%d]):Failed to store running frame, node(%d), index(%d), frameCount(%d), ret(%d)",
+                            __FUNCTION__, __LINE__, i, bufferIndex[i], newFrame->getFrameCount(), ret);
+
+                    if (m_bufferManager[i] != NULL)
+                        ret = m_bufferManager[i]->putBuffer(buffer[i].index, EXYNOS_CAMERA_BUFFER_POSITION_NONE);
+
+                    if (ret != NO_ERROR) {
+                        CLOGE("ERR(%s[%d]):Buffer manager putBuffer fail, manager(%d), frameCount(%d), ret(%d)",
+                                __FUNCTION__, __LINE__, i, newFrame->getFrameCount(), ret);
+                    }
+
+                    newFrame->setRequest(pipeId, false);
+                    m_skipPutBuffer[i] = false;
+                    m_skipBuffer[i].index = -2;
+                    bufferIndex[i] = -2;
+                    continue;
                 }
 
-                m_runningFrameList[i][(bufferIndex[i])] = newFrame;
-                m_numOfRunningFrame[i]++;
                 m_skipPutBuffer[i] = false;
                 m_skipBuffer[i].index = -2;
             }
@@ -1804,6 +1899,8 @@ CLEAN_FRAME:
     CLOGD("DEBUG(%s[%d]):clean frame, frameCount(%d)",
             __FUNCTION__, __LINE__, newFrame->getFrameCount());
 
+    m_purgeRunningFrame(newFrame);
+
 #ifdef USE_MCPIPE_SERIALIZATION_MODE
     if (m_serializeOperation == true) {
         ExynosCameraMCPipe::g_serializationLock.unlock();
@@ -1811,18 +1908,6 @@ CLEAN_FRAME:
                 __FUNCTION__, __LINE__, m_name);
     }
 #endif
-
-    ret = newFrame->setSrcBufferState(getPipeId(), ENTITY_BUFFER_STATE_ERROR);
-    if (ret != NO_ERROR) {
-        CLOGE("ERR(%s[%d]):setSrcBuffer state fail, frameCount(%d), ret(%d)",
-                __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
-    }
-
-    ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_ERROR);
-    if (ret != NO_ERROR) {
-        CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
-                __FUNCTION__, __LINE__, getPipeId(), newFrame->getFrameCount(), ret);
-    }
 
     for (int i = (OTF_NODE_BASE - 1); i > OUTPUT_NODE; i--) {
         if (m_node[i] != NULL
@@ -1841,8 +1926,8 @@ CLEAN_FRAME:
 
     ret = m_completeFrame(newFrame, false);
     if (ret != NO_ERROR) {
-        CLOGE("ERR(%s[%d]):Complete frame fail, frameCount(%d), ret(%d)", __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
-        /* TODO: doing exception handling */
+        CLOGE("ERR(%s[%d]):Complete frame fail, frameCount(%d), ret(%d)",
+                __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
     }
 
     if (m_frameDoneQ != NULL && m_flagFrameDoneQ == true)
@@ -1861,6 +1946,8 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
     status_t checkRet = NO_ERROR;
 
     ExynosCameraFrame *newFrame = NULL;
+    ExynosCameraFrame *requestFrame = NULL;
+    ExynosCameraFrame *dqFrame = NULL;
     ExynosCameraBuffer buffer[OTF_NODE_BASE];
     int pipeId = 0;
     int v4l2Colorformat = 0;
@@ -1889,6 +1976,12 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
         return BAD_VALUE;
     }
 
+    if (m_flagTryStop == true) {
+        CLOGW("WARN(%s[%d]):skip dequeue handling while stopping pipe", __FUNCTION__, __LINE__);
+        return INVALID_OPERATION;
+    }
+    requestFrame = newFrame;
+
     /* 2. Get output buffer(SrcBuffer) from node */
     if (m_node[OUTPUT_NODE] != NULL) {
         ret = m_node[OUTPUT_NODE]->getBuffer(&(buffer[OUTPUT_NODE]), &(bufferIndex[OUTPUT_NODE]));
@@ -1897,45 +1990,11 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
             CLOGE("ERR(%s[%d]):node(%s)->getBuffer() fail, index(%d), frameCount(%d), ret(%d)",
                     __FUNCTION__, __LINE__, m_deviceInfo->nodeName[OUTPUT_NODE],
                     bufferIndex[OUTPUT_NODE], newFrame->getFrameCount(), ret);
-            /* TODO: doing exception handling */
-            /* Comment out : dqblock case was disappeared */
             /*
-            for (int i = (MAX_NODE - 1); i > OUTPUT_NODE; i--) {
-                if (newFrame->getRequest(getPipeId() + i) == true)
-                    m_skipPutBuffer[i] = true;
-            }
-
-            ret = m_completeFrame(newFrame, false);
-            if (ret != NO_ERROR) {
-                CLOGE("ERR(%s[%d]):Complete frame fail, ret(%d)", __FUNCTION__, __LINE__, ret);
-            }
-
-            goto CLEAN;
-            */
-
-            if (bufferIndex[OUTPUT_NODE] >= 0) {
-                newFrame = m_runningFrameList[OUTPUT_NODE][bufferIndex[OUTPUT_NODE]];
-            } else {
-                ret = newFrame->getSrcBuffer(getPipeId(), &buffer[OUTPUT_NODE]);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):Frame get buffer fail, frameCount(%d), ret(%d)",
-                            __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
-                } else {
-                    buffer[OUTPUT_NODE].index = -2;
-                }
-            }
-
-            if (newFrame == NULL) {
-                CLOGE("ERR(%s[%d]):Invalid DQ buffer index(%d)", __FUNCTION__, __LINE__, bufferIndex[OUTPUT_NODE]);
-                ret = BAD_VALUE;
-                goto EXIT;
-            }
-
-            ret = newFrame->setSrcBufferState(getPipeId(), ENTITY_BUFFER_STATE_ERROR);
-            if (ret != NO_ERROR) {
-                CLOGE("ERR(%s[%d]):setSrcBuffer state fail, frameCount(%d), ret(%d)",
-                        __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
-            }
+             * Fail fast on OUTPUT node DQ error. During provider restart/flush,
+             * stale frame pointers or destroyed locks can trigger fatal aborts.
+             */
+            goto EXIT;
         } else {
             if (bufferIndex[OUTPUT_NODE] < 0) {
                 CLOGE("ERR(%s[%d]):Invalid DQ buffer index(%d)", __FUNCTION__, __LINE__, bufferIndex[OUTPUT_NODE]);
@@ -1948,7 +2007,12 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                 1. in case of NDONE,  dq order was reversed.
                 2. always use the m_runningFrameList instead of m_requestFrameQ
             */
-            newFrame = m_runningFrameList[OUTPUT_NODE][bufferIndex[OUTPUT_NODE]];
+            newFrame = m_peekRunningFrame(OUTPUT_NODE, bufferIndex[OUTPUT_NODE]);
+            if (newFrame == NULL) {
+                CLOGW("WARN(%s[%d]):runningFrameList[%d][%d] is NULL, use requestFrame",
+                        __FUNCTION__, __LINE__, OUTPUT_NODE, bufferIndex[OUTPUT_NODE]);
+                newFrame = requestFrame;
+            }
             ret = newFrame->getSrcBuffer(getPipeId(), &buffer[OUTPUT_NODE]);
             if (ret != NO_ERROR) {
                 CLOGE("ERR(%s[%d]):Frame get buffer fail, frameCount(%d), ret(%d)",
@@ -1973,7 +2037,7 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
             }
         }
 
-        if (bufferIndex[OUTPUT_NODE] >= 0) {
+        if (bufferIndex[OUTPUT_NODE] >= 0 && nodeDqRet[OUTPUT_NODE] == NO_ERROR) {
     /* 3. Update frame from dynamic metadata of output node buffer(SrcBuffer) for request, ... */
             ret = m_updateMetadataToFrame(buffer[OUTPUT_NODE].addr[buffer[OUTPUT_NODE].planeCount - 1], buffer[OUTPUT_NODE].index, newFrame, OUTPUT_NODE);
             if (ret != NO_ERROR) {
@@ -1981,8 +2045,7 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                         __FUNCTION__, __LINE__, newFrame->getFrameCount(), ret);
             }
 
-            m_runningFrameList[OUTPUT_NODE][bufferIndex[OUTPUT_NODE]] = NULL;
-            m_numOfRunningFrame[OUTPUT_NODE]--;
+            m_takeRunningFrame(OUTPUT_NODE, bufferIndex[OUTPUT_NODE]);
         }
     }
 
@@ -2031,7 +2094,12 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                 /* TODO: doing exception handling */
 
                 if (bufferIndex[i] >= 0) {
-                    newFrame = m_runningFrameList[i][bufferIndex[i]];
+                    /*
+                     * Same as OUTPUT node: avoid dereferencing potentially stale frame pointer
+                     * when DQ fails with an index.
+                     */
+                    m_takeRunningFrame((enum NODE_TYPE)i, bufferIndex[i]);
+                    bufferIndex[i] = -2;
                 } else {
                     ret = newFrame->getDstBuffer(getPipeId(), &buffer[i], i);
                     if (ret != NO_ERROR) {
@@ -2056,23 +2124,25 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                 }
             }
 
+            dqFrame = NULL;
             if (bufferIndex[i] >= 0) {
-                m_runningFrameList[i][bufferIndex[i]] = NULL;
-                m_numOfRunningFrame[i]--;
+                dqFrame = m_takeRunningFrame((enum NODE_TYPE)i, bufferIndex[i]);
             }
 
     /* 5. Link capture node buffer(DstBuffer) to frame */
             if (bufferIndex[i] >= 0 && nodeDqRet[i] == NO_ERROR) {
                 if (bufferIndex[i] != buffer[i].index)
-                    newFrame = m_runningFrameList[i][bufferIndex[i]];
+                    newFrame = m_peekRunningFrame((enum NODE_TYPE)i, bufferIndex[i]);
+                else
+                    newFrame = dqFrame;
 
-                /* HACK: Should change ExynosCamera, Frame */
-                ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_REQUESTED, i);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
-                            __FUNCTION__, __LINE__, pipeId, newFrame->getFrameCount(), ret);
+                if (newFrame == NULL) {
+                    CLOGW("WARN(%s[%d]):runningFrameList[%d][%d] is NULL, use requestFrame",
+                            __FUNCTION__, __LINE__, i, bufferIndex[i]);
+                    newFrame = (dqFrame != NULL) ? dqFrame : requestFrame;
                 }
 
+                bool dstBufferLinked = false;
                 ret = newFrame->setDstBuffer(getPipeId(), buffer[i], i, INDEX(pipeId));
                 if (ret != NO_ERROR) {
                     CLOGE("ERR(%s[%d]):Frame set dst buffer fail, frameCount(%d), ret(%d)",
@@ -2087,15 +2157,20 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                     }
 
                     newFrame->setRequest(pipeId, false);
+                    continue;
+                } else {
+                    dstBufferLinked = true;
                 }
 
-                ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_COMPLETE, i);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
-                            __FUNCTION__, __LINE__, getPipeId(), newFrame->getFrameCount(), ret);
-                }
+                if (dstBufferLinked == true) {
+                    ret = newFrame->setDstBufferState(getPipeId(), ENTITY_BUFFER_STATE_COMPLETE, i);
+                    if (ret != NO_ERROR) {
+                        CLOGE("ERR(%s[%d]):setDstBuffer state fail, pipeID(%d), frameCount(%d), ret(%d)",
+                                __FUNCTION__, __LINE__, getPipeId(), newFrame->getFrameCount(), ret);
+                    }
 
-                captureNodeCount++;
+                    captureNodeCount++;
+                }
             }
 
     /* 6. Update metadata of capture node buffer(DstBuffer) from output node buffer(SrcBuffer) */
@@ -2105,9 +2180,10 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                 m_node[OUTPUT_NODE]->getColorFormat(&v4l2Colorformat, &planeCount[OUTPUT_NODE]);
                 m_node[i]->getColorFormat(&v4l2Colorformat, &planeCount[i]);
 
-                camera2_shot_ext *shot_ext_src = (struct camera2_shot_ext *)(buffer[OUTPUT_NODE].addr[(planeCount[OUTPUT_NODE] - 1)]);
-                camera2_shot_ext *shot_ext_dst = (struct camera2_shot_ext *)(buffer[i].addr[(planeCount[i] - 1)]);
+                camera2_shot_ext *shot_ext_src = m_getShotExtFromBuffer(&buffer[OUTPUT_NODE]);
+                camera2_shot_ext *shot_ext_dst = m_getShotExtFromBuffer(&buffer[i]);
                 if (shot_ext_src != NULL && shot_ext_dst != NULL) {
+                    m_stampShotMagic(shot_ext_src);
                     memcpy(&shot_ext_dst->shot.ctl, &shot_ext_src->shot.ctl, sizeof(struct camera2_ctl) - sizeof(struct camera2_entry_ctl));
                     memcpy(&shot_ext_dst->shot.udm, &shot_ext_src->shot.udm, sizeof(struct camera2_udm));
                     memcpy(&shot_ext_dst->shot.dm, &shot_ext_src->shot.dm, sizeof(struct camera2_dm));
@@ -2119,6 +2195,7 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
                     shot_ext_dst->fd_bypass = shot_ext_src->fd_bypass;
                     shot_ext_dst->shot.dm.request.frameCount = shot_ext_src->shot.dm.request.frameCount;
                     shot_ext_dst->shot.magicNumber= shot_ext_src->shot.magicNumber;
+                    m_stampShotMagic(shot_ext_dst);
                 } else {
                     CLOGE("ERR(%s[%d]):metadata address fail, frameCount(%d) shot_ext src(%p) dst(%p) ",
                                 __FUNCTION__, __LINE__, newFrame->getFrameCount(), shot_ext_src, shot_ext_dst);
@@ -2190,6 +2267,8 @@ status_t ExynosCameraMCPipe::m_getBuffer(void)
 
     /* 8. Push frame to out of Pipe */
 CLEAN:
+    m_purgeRunningFrame(newFrame);
+
     m_outputFrameQ->pushProcessQ(&newFrame);
     if ((m_parameters->isUseEarlyFrameReturn() == false
         || m_reprocessing == true)
@@ -2203,6 +2282,12 @@ CLEAN:
     CLOGV("DEBUG(%s[%d]):OUT-", __FUNCTION__, __LINE__);
 
 EXIT:
+    if (ret != NO_ERROR) {
+        m_purgeRunningFrame(newFrame);
+        if (requestFrame != newFrame)
+            m_purgeRunningFrame(requestFrame);
+    }
+
 #ifdef USE_MCPIPE_SERIALIZATION_MODE
     if (m_serializeOperation == true) {
         ExynosCameraMCPipe::g_serializationLock.unlock();
@@ -2239,59 +2324,70 @@ status_t ExynosCameraMCPipe::m_updateMetadataFromFrame(ExynosCameraFrame *frame,
     CLOGV("DEBUG(%s[%d])", __FUNCTION__, __LINE__);
     status_t ret = NO_ERROR;
 
-    camera2_shot_ext *shot_ext = (struct camera2_shot_ext *)(buffer->addr[buffer->planeCount - 1]);
+    camera2_shot_ext *shot_ext = m_getShotExtFromBuffer(buffer);
 
-    if (shot_ext != NULL) {
-        int perframePosition = 0;
-        int zoomParamInfo = m_parameters->getZoomLevel();
-        int zoomFrameInfo = 0;
-        int previewW = 0, previewH = 0;
-        int pictureW = 0, pictureH = 0;
-        int videoW = 0, videoH = 0;
-        ExynosRect sensorSize;
-        ExynosRect bnsSize;
-        ExynosRect previewBayerCropSize;
-        ExynosRect pictureBayerCropSize;
-        ExynosRect bdsSize;
-        camera2_node_group node_group_info;
-        camera2_node_group node_group_info_isp;
-        camera2_node_group node_group_info_tpu_sc;
-        char captureNodeName[CAPTURE_NODE_MAX][EXYNOS_CAMERA_NAME_STR_SIZE];
-        for (int i = 0; i < CAPTURE_NODE_MAX; i++)
-            memset(captureNodeName[i], 0, EXYNOS_CAMERA_NAME_STR_SIZE);
+    if (shot_ext == NULL) {
+        CLOGE("ERR(%s[%d]):metadata address fail, frameCount(%d), buffer.index(%d), planeCount(%d)",
+                __FUNCTION__, __LINE__,
+                frame != NULL ? frame->getFrameCount() : -1,
+                buffer != NULL ? buffer->index : -1,
+                buffer != NULL ? buffer->planeCount : -1);
+        return BAD_VALUE;
+    }
 
-        if (INDEX(getPipeId()) == (uint32_t)m_parameters->getPerFrameControlPipe()
-            || getPipeId() == (uint32_t)m_parameters->getPerFrameControlReprocessingPipe()) {
-            frame->getMetaData(shot_ext);
+    int perframePosition = 0;
+    int zoomParamInfo = m_parameters->getZoomLevel();
+    int zoomFrameInfo = 0;
+    int previewW = 0, previewH = 0;
+    int pictureW = 0, pictureH = 0;
+    int videoW = 0, videoH = 0;
+    ExynosRect sensorSize;
+    ExynosRect bnsSize;
+    ExynosRect previewBayerCropSize;
+    ExynosRect pictureBayerCropSize;
+    ExynosRect bdsSize;
+    camera2_node_group node_group_info;
+    camera2_node_group node_group_info_isp;
+    camera2_node_group node_group_info_tpu_sc;
+    char captureNodeName[CAPTURE_NODE_MAX][EXYNOS_CAMERA_NAME_STR_SIZE];
+    for (int i = 0; i < CAPTURE_NODE_MAX; i++)
+        memset(captureNodeName[i], 0, EXYNOS_CAMERA_NAME_STR_SIZE);
 
-            if (m_parameters->getHalVersion() != IS_HAL_VER_3_2) {
-                ret = m_parameters->duplicateCtrlMetadata((void *)shot_ext);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):duplicate Ctrl metadata fail", __FUNCTION__, __LINE__);
-                    return INVALID_OPERATION;
-                }
-                // Setfile index is updated by capture intent at HAL3
-                setMetaSetfile(shot_ext, m_setfile);
+    /* Always stamp the magic just before qbuf on 3AA source metadata. */
+    m_stampShotMagic(shot_ext);
+
+    if (INDEX(getPipeId()) == (uint32_t)m_parameters->getPerFrameControlPipe()
+        || getPipeId() == (uint32_t)m_parameters->getPerFrameControlReprocessingPipe()) {
+        frame->getMetaData(shot_ext);
+
+        if (m_parameters->getHalVersion() != IS_HAL_VER_3_2) {
+            ret = m_parameters->duplicateCtrlMetadata((void *)shot_ext);
+            if (ret != NO_ERROR) {
+                CLOGE("ERR(%s[%d]):duplicate Ctrl metadata fail", __FUNCTION__, __LINE__);
+                return INVALID_OPERATION;
             }
+            // Setfile index is updated by capture intent at HAL3
+            setMetaSetfile(shot_ext, m_setfile);
         }
+    }
 
-        if (m_reprocessing == false)
-            m_activityControl->activityBeforeExecFunc(getPipeId(), (void *)buffer);
+    if (m_reprocessing == false)
+        m_activityControl->activityBeforeExecFunc(getPipeId(), (void *)buffer);
 
 #ifdef SET_SETFILE_BY_SHOT_REPROCESSING
-        /* setfile setting */
-        if (m_reprocessing == true) {
-            int yuvRange = 0;
-            int setfile = 0;
-            m_parameters->getSetfileYuvRange(m_reprocessing, &setfile, &yuvRange);
-            ALOGD("INFO(%s[%d]):setfile(%d),m_reprocessing(%d)", __FUNCTION__, __LINE__, setfile, m_reprocessing);
-            setMetaSetfile(shot_ext, setfile);
-        }
+    /* setfile setting */
+    if (m_reprocessing == true) {
+        int yuvRange = 0;
+        int setfile = 0;
+        m_parameters->getSetfileYuvRange(m_reprocessing, &setfile, &yuvRange);
+        ALOGD("INFO(%s[%d]):setfile(%d),m_reprocessing(%d)", __FUNCTION__, __LINE__, setfile, m_reprocessing);
+        setMetaSetfile(shot_ext, setfile);
+    }
 #endif
 
-        CLOGV("DEBUG(%s[%d]):frameCount(%d), rCount(%d)",
-                __FUNCTION__, __LINE__,
-                frame->getFrameCount(), getMetaDmRequestFrameCount(shot_ext));
+    CLOGV("DEBUG(%s[%d]):frameCount(%d), rCount(%d)",
+            __FUNCTION__, __LINE__,
+            frame->getFrameCount(), getMetaDmRequestFrameCount(shot_ext));
 
         frame->getNodeGroupInfo(&node_group_info, m_perframeMainNodeGroupInfo[OUTPUT_NODE].perFrameLeaderInfo.perframeInfoIndex, &zoomFrameInfo);
 
@@ -2442,9 +2538,11 @@ status_t ExynosCameraMCPipe::m_updateMetadataFromFrame(ExynosCameraFrame *frame,
            m_dumpPerframeNodeGroupInfo("m_perframeCaptureNodeGroupInfo", m_perframeMainNodeGroupInfo[i]);
          */
 
-        /* dump info on shot_ext, just before qbuf */
-        /* m_dumpPerframeShotInfo(m_deviceInfo->nodeName[OUTPUT_NODE], frame->getFrameCount(), shot_ext); */
-    }
+    /* Keep the mandatory marker intact after all metadata updates. */
+    m_stampShotMagic(shot_ext);
+
+    /* dump info on shot_ext, just before qbuf */
+    /* m_dumpPerframeShotInfo(m_deviceInfo->nodeName[OUTPUT_NODE], frame->getFrameCount(), shot_ext); */
 
     return ret;
 }
@@ -2454,42 +2552,53 @@ status_t ExynosCameraMCPipe::m_updateMetadataFromFrame_v2(ExynosCameraFrame *fra
     CLOGV("DEBUG(%s[%d])", __FUNCTION__, __LINE__);
     status_t ret = NO_ERROR;
 
-    camera2_shot_ext *shot_ext = (struct camera2_shot_ext *)(buffer->addr[buffer->planeCount - 1]);
+    camera2_shot_ext *shot_ext = m_getShotExtFromBuffer(buffer);
 
-    if (shot_ext != NULL) {
-        int perframePosition = 0;
-        int zoomParamInfo = m_parameters->getZoomLevel();
-        int zoomFrameInfo = 0;
-        int previewW = 0, previewH = 0;
-        int pictureW = 0, pictureH = 0;
-        int videoW = 0, videoH = 0;
-        ExynosRect sensorSize;
-        ExynosRect bnsSize;
-        ExynosRect previewBayerCropSize;
-        ExynosRect pictureBayerCropSize;
-        ExynosRect bdsSize;
-        camera2_node_group node_group_info;
-        char captureNodeName[CAPTURE_NODE_MAX][EXYNOS_CAMERA_NAME_STR_SIZE];
-        for (int i = 0; i < CAPTURE_NODE_MAX; i++)
-            memset(captureNodeName[i], 0, EXYNOS_CAMERA_NAME_STR_SIZE);
+    if (shot_ext == NULL) {
+        CLOGE("ERR(%s[%d]):metadata address fail, frameCount(%d), buffer.index(%d), planeCount(%d)",
+                __FUNCTION__, __LINE__,
+                frame != NULL ? frame->getFrameCount() : -1,
+                buffer != NULL ? buffer->index : -1,
+                buffer != NULL ? buffer->planeCount : -1);
+        return BAD_VALUE;
+    }
 
-        frame->getMetaData(shot_ext);
+    int perframePosition = 0;
+    int zoomParamInfo = m_parameters->getZoomLevel();
+    int zoomFrameInfo = 0;
+    int previewW = 0, previewH = 0;
+    int pictureW = 0, pictureH = 0;
+    int videoW = 0, videoH = 0;
+    ExynosRect sensorSize;
+    ExynosRect bnsSize;
+    ExynosRect previewBayerCropSize;
+    ExynosRect pictureBayerCropSize;
+    ExynosRect bdsSize;
+    camera2_node_group node_group_info;
+    char captureNodeName[CAPTURE_NODE_MAX][EXYNOS_CAMERA_NAME_STR_SIZE];
+    for (int i = 0; i < CAPTURE_NODE_MAX; i++)
+        memset(captureNodeName[i], 0, EXYNOS_CAMERA_NAME_STR_SIZE);
 
-        if (INDEX(getPipeId()) == (uint32_t)m_parameters->getPerFrameControlPipe()
-            || getPipeId() == (uint32_t)m_parameters->getPerFrameControlReprocessingPipe()) {
-            if (m_parameters->getHalVersion() != IS_HAL_VER_3_2) {
-                ret = m_parameters->duplicateCtrlMetadata((void *)shot_ext);
-                if (ret != NO_ERROR) {
-                    CLOGE("ERR(%s[%d]):duplicate Ctrl metadata fail", __FUNCTION__, __LINE__);
-                    return INVALID_OPERATION;
-                }
+    /* Always stamp the magic just before qbuf on 3AA source metadata. */
+    m_stampShotMagic(shot_ext);
+
+    frame->getMetaData(shot_ext);
+
+    if (INDEX(getPipeId()) == (uint32_t)m_parameters->getPerFrameControlPipe()
+        || getPipeId() == (uint32_t)m_parameters->getPerFrameControlReprocessingPipe()) {
+        if (m_parameters->getHalVersion() != IS_HAL_VER_3_2) {
+            ret = m_parameters->duplicateCtrlMetadata((void *)shot_ext);
+            if (ret != NO_ERROR) {
+                CLOGE("ERR(%s[%d]):duplicate Ctrl metadata fail", __FUNCTION__, __LINE__);
+                return INVALID_OPERATION;
             }
-
-            setMetaSetfile(shot_ext, m_setfile);
         }
 
-        if (m_reprocessing == false)
-            m_activityControl->activityBeforeExecFunc(getPipeId(), (void *)buffer);
+        setMetaSetfile(shot_ext, m_setfile);
+    }
+
+    if (m_reprocessing == false)
+        m_activityControl->activityBeforeExecFunc(getPipeId(), (void *)buffer);
 
 #ifdef SET_SETFILE_BY_SHOT_REPROCESSING
         /* setfile setting */
@@ -2604,9 +2713,11 @@ status_t ExynosCameraMCPipe::m_updateMetadataFromFrame_v2(ExynosCameraFrame *fra
            m_dumpPerframeNodeGroupInfo("m_perframeCaptureNodeGroupInfo", m_perframeMainNodeGroupInfo[i]);
          */
 
-        /* dump info on shot_ext, just before qbuf */
-        /* m_dumpPerframeShotInfo(m_deviceInfo->nodeName[OUTPUT_NODE], frame->getFrameCount(), shot_ext); */
-    }
+    /* Keep the mandatory marker intact after all metadata updates. */
+    m_stampShotMagic(shot_ext);
+
+    /* dump info on shot_ext, just before qbuf */
+    /* m_dumpPerframeShotInfo(m_deviceInfo->nodeName[OUTPUT_NODE], frame->getFrameCount(), shot_ext); */
 
     return ret;
 }
@@ -2681,7 +2792,7 @@ status_t ExynosCameraMCPipe::m_getFrameByIndex(ExynosCameraFrame **frame, int in
         return BAD_VALUE;
     }
 
-    *frame = m_runningFrameList[nodeLocation][index];
+    *frame = m_peekRunningFrame(nodeLocation, index);
     if (*frame == NULL) {
         CLOGE("ERR(%s[%d]):Unknown buffer, index %d frame is NULL", __FUNCTION__, __LINE__, index);
         dump();
@@ -2689,6 +2800,119 @@ status_t ExynosCameraMCPipe::m_getFrameByIndex(ExynosCameraFrame **frame, int in
     }
 
     return NO_ERROR;
+}
+
+void ExynosCameraMCPipe::m_clearRunningFrameSlotLocked(enum NODE_TYPE nodeLocation, int index)
+{
+    if (nodeLocation < OUTPUT_NODE || nodeLocation >= MAX_NODE || index < 0 || index >= MAX_BUFFERS)
+        return;
+
+    ExynosCameraFrame *frame = m_runningFrameList[nodeLocation][index];
+    if (frame == NULL)
+        return;
+
+#ifdef USE_FRAME_REFERENCE_COUNT
+    frame->decRef();
+#endif
+    m_runningFrameList[nodeLocation][index] = NULL;
+    if (m_numOfRunningFrame[nodeLocation] > 0)
+        m_numOfRunningFrame[nodeLocation]--;
+}
+
+void ExynosCameraMCPipe::m_clearRunningFrameList(bool clearAllSlots)
+{
+    Mutex::Autolock lock(m_pipeframeLock);
+
+    for (int i = OUTPUT_NODE; i < MAX_NODE; i++) {
+        int maxCount = clearAllSlots ? MAX_BUFFERS : static_cast<int>(m_numBuffers[i]);
+        if (maxCount > MAX_BUFFERS)
+            maxCount = MAX_BUFFERS;
+
+        for (int j = 0; j < maxCount; j++) {
+            m_clearRunningFrameSlotLocked((enum NODE_TYPE)i, j);
+        }
+
+        m_numOfRunningFrame[i] = 0;
+    }
+}
+
+status_t ExynosCameraMCPipe::m_storeRunningFrame(enum NODE_TYPE nodeLocation, int index, ExynosCameraFrame *frame)
+{
+    if (m_flagTryStop == true)
+        return INVALID_OPERATION;
+
+    if (frame == NULL) {
+        CLOGE("ERR(%s[%d]):frame is NULL", __FUNCTION__, __LINE__);
+        return BAD_VALUE;
+    }
+
+    if (nodeLocation < OUTPUT_NODE || nodeLocation >= MAX_NODE || index < 0 || index >= MAX_BUFFERS) {
+        CLOGE("ERR(%s[%d]):invalid nodeLocation(%d) or index(%d)", __FUNCTION__, __LINE__, nodeLocation, index);
+        return BAD_VALUE;
+    }
+
+    Mutex::Autolock lock(m_pipeframeLock);
+    ExynosCameraFrame *curFrame = m_runningFrameList[nodeLocation][index];
+    if (curFrame != NULL && curFrame != frame) {
+        CLOGE("ERR(%s[%d]):runningFrameList[%d][%d] is already used (old:%p new:%p)",
+                __FUNCTION__, __LINE__, nodeLocation, index, (void *)curFrame, (void *)frame);
+        return INVALID_OPERATION;
+    }
+
+    if (curFrame == NULL) {
+#ifdef USE_FRAME_REFERENCE_COUNT
+        frame->incRef();
+#endif
+        m_runningFrameList[nodeLocation][index] = frame;
+        m_numOfRunningFrame[nodeLocation]++;
+    }
+
+    return NO_ERROR;
+}
+
+ExynosCameraFrame *ExynosCameraMCPipe::m_takeRunningFrame(enum NODE_TYPE nodeLocation, int index)
+{
+    if (nodeLocation < OUTPUT_NODE || nodeLocation >= MAX_NODE || index < 0 || index >= MAX_BUFFERS) {
+        CLOGE("ERR(%s[%d]):invalid nodeLocation(%d) or index(%d)", __FUNCTION__, __LINE__, nodeLocation, index);
+        return NULL;
+    }
+
+    Mutex::Autolock lock(m_pipeframeLock);
+    ExynosCameraFrame *frame = m_runningFrameList[nodeLocation][index];
+    if (frame != NULL) {
+        m_clearRunningFrameSlotLocked(nodeLocation, index);
+    }
+
+    return frame;
+}
+
+ExynosCameraFrame *ExynosCameraMCPipe::m_peekRunningFrame(enum NODE_TYPE nodeLocation, int index)
+{
+    if (m_flagTryStop == true)
+        return NULL;
+
+    if (nodeLocation < OUTPUT_NODE || nodeLocation >= MAX_NODE || index < 0 || index >= MAX_BUFFERS) {
+        CLOGE("ERR(%s[%d]):invalid nodeLocation(%d) or index(%d)", __FUNCTION__, __LINE__, nodeLocation, index);
+        return NULL;
+    }
+
+    Mutex::Autolock lock(m_pipeframeLock);
+    return m_runningFrameList[nodeLocation][index];
+}
+
+void ExynosCameraMCPipe::m_purgeRunningFrame(ExynosCameraFrame *frame)
+{
+    if (frame == NULL)
+        return;
+
+    Mutex::Autolock lock(m_pipeframeLock);
+    for (int i = OUTPUT_NODE; i < MAX_NODE; i++) {
+        for (int j = 0; j < MAX_BUFFERS; j++) {
+            if (m_runningFrameList[i][j] == frame) {
+                m_clearRunningFrameSlotLocked((enum NODE_TYPE)i, j);
+            }
+        }
+    }
 }
 
 status_t ExynosCameraMCPipe::m_completeFrame(
@@ -3541,7 +3765,6 @@ bool ExynosCameraMCPipe::m_flagValidInt(int num)
 
 bool ExynosCameraMCPipe::m_checkThreadLoop(frame_queue_t *frameQ)
 {
-    Mutex::Autolock lock(m_pipeframeLock);
     bool loop = false;
 
     if (m_reprocessing == false)

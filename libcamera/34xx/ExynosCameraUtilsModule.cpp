@@ -364,10 +364,36 @@ void updateNodeGroupInfoFront(
     }
 
     /* Capture 1 : SCP */
-    node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[0] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[0];
-    node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[1] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[1];
-    node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[2] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[2];
-    node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[3] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[3];
+    {
+        unsigned int scpInW = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[2];
+        unsigned int scpInH = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[3];
+
+        /*
+         * SCP centre-crop fix for aspect-ratio mismatch:
+         *
+         * When the BCROP (ISP output) is wider than the preview stream
+         * (e.g. 1920x1080 16:9 BCROP vs 1440x1080 4:3 preview) the SCP
+         * would non-uniformly scale (squish) the content.  Instead,
+         * centre-crop the SCP input so it matches the preview aspect ratio
+         * and produce a 1:1 pixel mapping — no distortion.
+         *
+         * The capture path (GSC) still reads from the full ISP output via
+         * shot_stream->output_crop_region, so the 16:9 capture is unaffected.
+         */
+        if (scpInW > (unsigned)previewW && scpInH == (unsigned)previewH) {
+            /* Horizontal centre-crop: take a previewW-wide strip from centre */
+            unsigned int cropX = (scpInW - (unsigned)previewW) / 2;
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[0] = cropX;
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[1] = 0;
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[2] = (unsigned)previewW;
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[3] = (unsigned)previewH;
+        } else {
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[0] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[0];
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[1] = node_group_info_isp->capture[PERFRAME_FRONT_SCC_POS].output.cropRegion[1];
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[2] = scpInW;
+            node_group_info_isp->capture[PERFRAME_FRONT_SCP_POS].input.cropRegion[3] = scpInH;
+        }
+    }
 
     if (isOwnScc(cameraId) == true) {
         /* HACK: When Driver do not support SCP scaling */

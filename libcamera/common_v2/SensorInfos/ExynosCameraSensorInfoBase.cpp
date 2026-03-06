@@ -2442,6 +2442,8 @@ ExynosSensorSR261Base::ExynosSensorSR261Base() : ExynosSensorInfoBase()
 
     minFps = 1;
     maxFps = 30;
+    /* Keep HAL1/HAL3 behavior aligned with Exynos7580 stock OTF camera chain. */
+    flite3aaOtfSupport = true;
 
 #if defined(USE_SUBDIVIDED_EV)
     minExposureCompensation = -20;
@@ -2576,6 +2578,16 @@ ExynosSensorSR261Base::ExynosSensorSR261Base() : ExynosSensorInfoBase()
     frontFPSListMax        = sizeof(SR261_FPS_RANGE_LIST) / (sizeof(int) * 2);
     hiddenFrontFPSListMax    = sizeof(SR261_HIDDEN_FPS_RANGE_LIST) / (sizeof(int) * 2);
 
+    /* Also populate rear* lists so SR261 works as camera 0 (BACK) on gvwifi */
+    rearPreviewListMax       = sizeof(SR261_PREVIEW_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    rearPictureListMax       = sizeof(SR261_PICTURE_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenRearPreviewListMax = sizeof(SR261_HIDDEN_PREVIEW_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenRearPictureListMax = sizeof(SR261_HIDDEN_PICTURE_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    rearVideoListMax         = sizeof(SR261_VIDEO_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    hiddenRearVideoListMax   = sizeof(SR261_HIDDEN_VIDEO_LIST) / (sizeof(int) * SIZE_OF_RESOLUTION);
+    rearFPSListMax           = sizeof(SR261_FPS_RANGE_LIST) / (sizeof(int) * 2);
+    hiddenRearFPSListMax     = sizeof(SR261_HIDDEN_FPS_RANGE_LIST) / (sizeof(int) * 2);
+
     /* Set supported preview/picture/video lists */
     frontPreviewList     = SR261_PREVIEW_LIST;
     frontPictureList     = SR261_PICTURE_LIST;
@@ -2586,6 +2598,16 @@ ExynosSensorSR261Base::ExynosSensorSR261Base() : ExynosSensorInfoBase()
     hiddenFrontVideoList   = SR261_HIDDEN_VIDEO_LIST;
     frontFPSList       = SR261_FPS_RANGE_LIST;
     hiddenFrontFPSList   = SR261_HIDDEN_FPS_RANGE_LIST;
+
+    /* Rear aliases for use as CAMERA_ID_BACK (camera 0) on gvwifi */
+    rearPreviewList      = SR261_PREVIEW_LIST;
+    rearPictureList      = SR261_PICTURE_LIST;
+    hiddenRearPreviewList= SR261_HIDDEN_PREVIEW_LIST;
+    hiddenRearPictureList= SR261_HIDDEN_PICTURE_LIST;
+    rearVideoList        = SR261_VIDEO_LIST;
+    hiddenRearVideoList  = SR261_HIDDEN_VIDEO_LIST;
+    rearFPSList          = SR261_FPS_RANGE_LIST;
+    hiddenRearFPSList    = SR261_HIDDEN_FPS_RANGE_LIST;
 };
 
 ExynosSensorSR259Base::ExynosSensorSR259Base() : ExynosSensorInfoBase()

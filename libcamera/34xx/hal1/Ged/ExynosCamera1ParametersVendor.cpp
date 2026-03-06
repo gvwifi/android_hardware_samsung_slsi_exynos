@@ -324,7 +324,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
         tempStr = String8::format("%dx%d", m_cameraInfo.previewW, m_cameraInfo.previewH);
     }
 
-    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES, tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES, tempStr.c_str());
     CLOGD("DEBUG(%s): Default preview size is %dx%d", __FUNCTION__, m_cameraInfo.previewW, m_cameraInfo.previewH);
     p.setPreviewSize(m_cameraInfo.previewW, m_cameraInfo.previewH);
 
@@ -361,9 +361,9 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
 #endif
 
-    CLOGD("DEBUG(%s): KEY_SUPPORTED_VIDEO_SIZES %s", __FUNCTION__, tempStr.string());
+    CLOGD("DEBUG(%s): KEY_SUPPORTED_VIDEO_SIZES %s", __FUNCTION__, tempStr.c_str());
 
-    p.set(CameraParameters::KEY_SUPPORTED_VIDEO_SIZES, tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_VIDEO_SIZES, tempStr.c_str());
 
     CLOGD("DEBUG(%s): Max video size is %dx%d", __FUNCTION__, m_cameraInfo.maxVideoW, m_cameraInfo.maxVideoH);
     CLOGD("DEBUG(%s): Default video size is %dx%d", __FUNCTION__, m_cameraInfo.videoW, m_cameraInfo.videoH);
@@ -372,7 +372,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     /* Video Format */
     if (getAdaptiveCSCRecording() == true) {
         CLOGI("INFO(%s[%d]):video_frame_foramt == YUV420SP_NV21", __FUNCTION__, __LINE__);
-        p.set(CameraParameters::KEY_VIDEO_FRAME_FORMAT, CameraParameters::PIXEL_FORMAT_YUV420SP_NV21);
+        p.set(CameraParameters::KEY_VIDEO_FRAME_FORMAT, CameraParameters::PIXEL_FORMAT_YUV420SP);
     } else {
         CLOGI("INFO(%s[%d]):video_frame_foramt == YUV420SP", __FUNCTION__, __LINE__);
         p.set(CameraParameters::KEY_VIDEO_FRAME_FORMAT, CameraParameters::PIXEL_FORMAT_YUV420SP);
@@ -381,7 +381,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     /* Preferred preview size for Video */
     tempStr.setTo("");
     tempStr = String8::format("%dx%d", m_cameraInfo.previewW, m_cameraInfo.previewH);
-    p.set(CameraParameters::KEY_PREFERRED_PREVIEW_SIZE_FOR_VIDEO, tempStr.string());
+    p.set(CameraParameters::KEY_PREFERRED_PREVIEW_SIZE_FOR_VIDEO, tempStr.c_str());
 
     /* Picture Size */
     getMaxPictureSize(&m_cameraInfo.pictureW, &m_cameraInfo.pictureH);
@@ -395,7 +395,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
         tempStr = String8::format("%dx%d", m_cameraInfo.pictureW, m_cameraInfo.pictureH);
     }
 
-    p.set(CameraParameters::KEY_SUPPORTED_PICTURE_SIZES, tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_PICTURE_SIZES, tempStr.c_str());
     CLOGD("DEBUG(%s): Default picture size is %dx%d", __FUNCTION__, m_cameraInfo.pictureW, m_cameraInfo.pictureH);
     p.setPictureSize(m_cameraInfo.pictureW, m_cameraInfo.pictureH);
 
@@ -415,7 +415,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
     /* 0x0 is no thumbnail mode */
     tempStr.append(",0x0");
-    p.set(CameraParameters::KEY_SUPPORTED_JPEG_THUMBNAIL_SIZES, tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_JPEG_THUMBNAIL_SIZES, tempStr.c_str());
     p.set(CameraParameters::KEY_JPEG_THUMBNAIL_WIDTH,  m_cameraInfo.thumbnailW);
     p.set(CameraParameters::KEY_JPEG_THUMBNAIL_HEIGHT, m_cameraInfo.thumbnailH);
 
@@ -484,7 +484,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
 
     p.set(CameraParameters::KEY_SUPPORTED_FOCUS_MODES,
-          tempStr.string());
+          tempStr.c_str());
 
     if (focusMode & FOCUS_MODE_AUTO)
         p.set(CameraParameters::KEY_FOCUS_MODE,
@@ -549,7 +549,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
         tempStr.append(CameraParameters::FLASH_MODE_TORCH);
     }
 
-    p.set(CameraParameters::KEY_SUPPORTED_FLASH_MODES, tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_FLASH_MODES, tempStr.c_str());
     p.set(CameraParameters::KEY_FLASH_MODE, CameraParameters::FLASH_MODE_OFF);
 
     /* scene mode */
@@ -616,7 +616,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
 
     p.set(CameraParameters::KEY_SUPPORTED_SCENE_MODES,
-          tempStr.string());
+          tempStr.c_str());
     p.set(CameraParameters::KEY_SCENE_MODE,
           CameraParameters::SCENE_MODE_AUTO);
 
@@ -660,7 +660,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
             tempStr.append(CameraParameters::EFFECT_AQUA);
         }
 
-        p.set(CameraParameters::KEY_SUPPORTED_EFFECTS, tempStr.string());
+        p.set(CameraParameters::KEY_SUPPORTED_EFFECTS, tempStr.c_str());
         p.set(CameraParameters::KEY_EFFECT, CameraParameters::EFFECT_NONE);
     }
 
@@ -700,7 +700,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
 
     p.set(CameraParameters::KEY_SUPPORTED_WHITE_BALANCE,
-          tempStr.string());
+          tempStr.c_str());
     p.set(CameraParameters::KEY_WHITE_BALANCE, CameraParameters::WHITE_BALANCE_AUTO);
 
     /* Auto Whitebalance Lock supported */
@@ -730,7 +730,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     }
 
     p.set(CameraParameters::KEY_SUPPORTED_ANTIBANDING,
-          tempStr.string());
+          tempStr.c_str());
 
     p.set(CameraParameters::KEY_ANTIBANDING, CameraParameters::ANTIBANDING_AUTO);
 
@@ -764,13 +764,13 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
             int max_zoom_ratio = (int)getMaxZoomRatio();
             tempStr.setTo("");
             if (getZoomRatioList(tempStr, maxZoom, max_zoom_ratio, m_staticInfo->zoomRatioList) == NO_ERROR)
-                p.set(CameraParameters::KEY_ZOOM_RATIOS, tempStr.string());
+                p.set(CameraParameters::KEY_ZOOM_RATIOS, tempStr.c_str());
             else
                 p.set(CameraParameters::KEY_ZOOM_RATIOS, "100");
 
             p.set("constant-growth-rate-zoom-supported", "true");
 
-            ALOGV("INFO(%s):zoomRatioList=%s", "setDefaultParameter", tempStr.string());
+            ALOGV("INFO(%s):zoomRatioList=%s", "setDefaultParameter", tempStr.c_str());
         } else {
             p.set(CameraParameters::KEY_ZOOM_SUPPORTED, "false");
             p.set(CameraParameters::KEY_SMOOTH_ZOOM_SUPPORTED, "false");
@@ -804,15 +804,15 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
         snprintf(strBuf, 256, ",%d", i);
         tempStr.append(strBuf);
     }
-    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FRAME_RATES,  tempStr.string());
+    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FRAME_RATES,  tempStr.c_str());
 
     minFpsRange = minFpsRange * 1000;
     maxFpsRange = maxFpsRange * 1000;
 
     tempStr.setTo("");
     getSupportedFpsList(tempStr, minFpsRange, maxFpsRange, m_cameraId, m_staticInfo);
-    CLOGI("INFO(%s):supportedFpsList=%s", "setDefaultParameter", tempStr.string());
-    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FPS_RANGE, tempStr.string());
+    CLOGI("INFO(%s):supportedFpsList=%s", "setDefaultParameter", tempStr.c_str());
+    p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FPS_RANGE, tempStr.c_str());
     /* p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FPS_RANGE, "(15000,30000),(30000,30000)"); */
 
     /* limit 30 fps on default setting. */
@@ -857,27 +857,27 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     int isoValues = getSupportedISO();
     tempStr.setTo("");
     if (isoValues & ISO_AUTO) {
-        tempStr.append(CameraParameters::ISO_AUTO);
+        tempStr.append("auto");
     }
     if (isoValues & ISO_100) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::ISO_100);
+        tempStr.append("100");
     }
     if (isoValues & ISO_200) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::ISO_200);
+        tempStr.append("200");
     }
     if (isoValues & ISO_400) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::ISO_400);
+        tempStr.append("400");
     }
     if (isoValues & ISO_800) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::ISO_800);
+        tempStr.append("800");
     }
 
     p.set("iso-values",
-          tempStr.string());
+          tempStr.c_str());
 
     p.set("wdr", 0);
     p.set("hdr-mode", 0);
@@ -887,15 +887,15 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
     int meteringModes = getSupportedMeteringMode();
     tempStr.setTo("");
     if (meteringModes & METERING_MODE_MATRIX) {
-        tempStr.append(CameraParameters::METERING_MATRIX);
+        tempStr.append("matrix");
     }
     if (meteringModes & METERING_MODE_CENTER) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::METERING_CENTER);
+        tempStr.append("center");
     }
     if (meteringModes & METERING_MODE_SPOT) {
         tempStr.append(",");
-        tempStr.append(CameraParameters::METERING_SPOT);
+        tempStr.append("spot");
     }
 
     p.set("brightness", 0);
@@ -941,7 +941,7 @@ void ExynosCamera1Parameters::setDefaultParameter(void)
 #if defined(TEST_APP_HIGH_SPEED_RECORDING)
     p.set("fast-fps-mode", 0);
 #endif
-    p.set(CameraParameters::KEY_DYNAMIC_RANGE_CONTROL, "off");
+    p.set("dynamic-range-control", "off");
 
     p.set("imageuniqueid-value", 0);
 
@@ -1423,7 +1423,7 @@ status_t ExynosCamera1Parameters::m_adjustPreviewSize(__unused int previewW, __u
 #else
         /* 1. try to get exact ratio */
         if (m_isSupportedPreviewSize(*newPreviewW, *newPreviewH) == false) {
-            ALOGE("ERR(%s): new preview size is invalid(%dx%d)", "Parameters", newPreviewW, newPreviewH);
+            ALOGE("ERR(%s): new preview size is invalid(%dx%d)", "Parameters", *newPreviewW, *newPreviewH);
         }
 
         /* 2. get bds size to set size to scp node due to internal scp buffer */
@@ -3318,7 +3318,30 @@ done:
 }
 
 int *ExynosCamera1Parameters::getHighSpeedSizeTable(int fpsMode) {
-    return getHighSpeedSizeTable(fpsMode);
+    int *sizeList = NULL;
+
+    switch (fpsMode) {
+    case CONFIG_MODE::HIGHSPEED_120:
+        if (m_staticInfo->videoSizeLutHighSpeed120 != NULL)
+            sizeList = m_staticInfo->videoSizeLutHighSpeed120[m_cameraInfo.previewSizeRatioId];
+        break;
+    case CONFIG_MODE::HIGHSPEED_240:
+        if (m_staticInfo->videoSizeLutHighSpeed240 != NULL)
+            sizeList = m_staticInfo->videoSizeLutHighSpeed240[m_cameraInfo.previewSizeRatioId];
+        break;
+    case CONFIG_MODE::HIGHSPEED_60:
+        if (m_staticInfo->videoSizeLutHighSpeed60 != NULL)
+            sizeList = m_staticInfo->videoSizeLutHighSpeed60[m_cameraInfo.previewSizeRatioId];
+        break;
+    default:
+        break;
+    }
+
+    /* Fallback to the generic high speed LUT */
+    if (sizeList == NULL && m_staticInfo->videoSizeLutHighSpeed != NULL)
+        sizeList = m_staticInfo->videoSizeLutHighSpeed[m_cameraInfo.previewSizeRatioId];
+
+    return sizeList;
 }
 
 status_t ExynosCamera1Parameters::calcPreviewGSCRect(ExynosRect *srcRect, ExynosRect *dstRect)

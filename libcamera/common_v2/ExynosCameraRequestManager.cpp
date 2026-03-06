@@ -851,9 +851,9 @@ ResultRequest ExynosCamera3Request::popResult(uint32_t resultKey)
     ResultRequest result = NULL;
 
     result = m_popResult(resultKey, &m_resultList, &m_resultListLock);
-    if (result < 0){
-        ALOGE("ERR(%s[%d]):popResult is failed request - Key(%u) frameCount(%u) /  result - Key(%u) frameCount(%u)",
-            __FUNCTION__, __LINE__, m_key, m_frameCount, result->getKey(), result->getFrameCount());
+    if (result == NULL){
+        ALOGE("ERR(%s[%d]):popResult is failed request - Key(%u) frameCount(%u)",
+            __FUNCTION__, __LINE__, m_key, m_frameCount);
         result = NULL;
     }
 
@@ -865,9 +865,9 @@ ResultRequest ExynosCamera3Request::getResult(uint32_t resultKey)
     ResultRequest result = NULL;
 
     result = m_getResult(resultKey, &m_resultList, &m_resultListLock);
-    if (result < 0){
-        ALOGE("ERR(%s[%d]):popResult is failed request - Key(%u) frameCount(%u) /  result - Key(%u) frameCount(%u)",
-            __FUNCTION__, __LINE__, m_key, m_frameCount, result->getKey(), result->getFrameCount());
+    if (result == NULL){
+        ALOGE("ERR(%s[%d]):getResult is failed request - Key(%u) frameCount(%u)",
+            __FUNCTION__, __LINE__, m_key, m_frameCount);
         result = NULL;
     }
 
@@ -1275,10 +1275,7 @@ int ExynosCamera3Request::getStreamId(int bufferIndex)
         return -1;
     }
 
-    if (m_streamIdList == NULL) {
-        ALOGE("ERR(%s[%d]):m_streamIdList is NULL", __FUNCTION__, __LINE__);
-        return -1;
-    }
+    /* m_streamIdList is a fixed-size array, no NULL check needed */
 
     return m_streamIdList[bufferIndex];
 }
@@ -1777,9 +1774,19 @@ status_t ExynosCameraRequestManager::m_delete(ExynosCameraRequest *item)
 {
     status_t ret = NO_ERROR;
 
+    if (item == NULL) {
+        CLOGW("WARN(%s[%d]):request is NULL", __FUNCTION__, __LINE__);
+        return BAD_VALUE;
+    }
+
     CLOGV("DEBUG(%s[%d]):m_delete -> delete request(%d)", __FUNCTION__, __LINE__, item->getFrameCount());
 
-    delete item;
+    /*
+     * ExynosCameraRequest is RefBase-derived. Destroying it via raw delete
+     * triggers explicit-destruction warnings and leaks weakref_impl.
+     */
+    sp<ExynosCameraRequest> request = item;
+    request.clear();
     item = NULL;
 
     return ret;

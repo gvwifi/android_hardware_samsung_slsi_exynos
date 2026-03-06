@@ -462,6 +462,46 @@ int gralloc_lock_ycbcr(gralloc_module_t const* module __unused,
         ycbcr->cb = (void *)(((unsigned long)hnd->base) + uOffset);
         ycbcr->cr = (void *)(((unsigned long)hnd->base) + vOffset);
         break;
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
+        /* NV21 multi-plane: Y in base, CrCb interleaved in base1 */
+        yStride = cStride = hnd->stride;
+        cStep = 2;
+        ycbcr->y  = (void*)((unsigned long)hnd->base);
+        ycbcr->cr = (void*)((unsigned long)hnd->base1);
+        ycbcr->cb = (void*)(((unsigned long)hnd->base1) + 1);
+        break;
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
+        /* NV12 multi-plane: Y in base, CbCr interleaved in base1 */
+        yStride = cStride = hnd->stride;
+        cStep = 2;
+        ycbcr->y  = (void*)((unsigned long)hnd->base);
+        ycbcr->cb = (void*)((unsigned long)hnd->base1);
+        ycbcr->cr = (void*)(((unsigned long)hnd->base1) + 1);
+        break;
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SPN:
+        /* NV12 single-plane with Exynos stride: Y then CbCr */
+        yStride = cStride = hnd->stride;
+        cStep = 2;
+        ycbcr->y  = (void*)((unsigned long)hnd->base);
+        ycbcr->cb = (void*)(((unsigned long)hnd->base) + hnd->stride * hnd->vstride + 256);
+        ycbcr->cr = (void*)(((unsigned long)hnd->base) + hnd->stride * hnd->vstride + 256 + 1);
+        break;
+    case HAL_PIXEL_FORMAT_EXYNOS_YV12_M:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P_M:
+        /* YV12/I420 multi-plane: Y in base, Cb/Cr in separate planes */
+        yStride = hnd->stride;
+        cStride = ALIGN(hnd->stride / 2, 16);
+        cStep = 1;
+        ycbcr->y  = (void*)((unsigned long)hnd->base);
+        if (hnd->format == HAL_PIXEL_FORMAT_EXYNOS_YV12_M) {
+            ycbcr->cr = (void*)((unsigned long)hnd->base1);
+            ycbcr->cb = (void*)((unsigned long)hnd->base2);
+        } else {
+            ycbcr->cb = (void*)((unsigned long)hnd->base1);
+            ycbcr->cr = (void*)((unsigned long)hnd->base2);
+        }
+        break;
     case HAL_PIXEL_FORMAT_YV12:
         yStride = ALIGN(hnd->width, 16);
         cStride = ALIGN(yStride/2, 16);

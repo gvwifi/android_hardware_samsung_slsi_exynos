@@ -18,10 +18,30 @@
 /* #define LOG_NDEBUG 0 */
 #define LOG_TAG "ExynosCamera3Parameters"
 #include <cutils/log.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include "ExynosCamera3Parameters.h"
 
 namespace android {
+namespace {
+bool isVideoNodeUsable(const char *path)
+{
+    if (access(path, F_OK) != 0) {
+        return false;
+    }
+
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+
+    return (errno == EBUSY || errno == EACCES || errno == EPERM);
+}
+}  // namespace
 
 ExynosCamera3Parameters::ExynosCamera3Parameters(int cameraId)
 {
@@ -1460,7 +1480,7 @@ status_t ExynosCamera3Parameters::m_adjustPreviewSize(__unused int previewW, __u
 #else
     /* 1. try to get exact ratio */
     if (m_isSupportedPreviewSize(*newPreviewW, *newPreviewH) == false) {
-        CLOGE("ERR(%s): new preview size is invalid(%dx%d)", "Parameters", newPreviewW, newPreviewH);
+        CLOGE("ERR(%s): new preview size is invalid(%dx%d)", "Parameters", *newPreviewW, *newPreviewH);
     }
 
 #if 0
@@ -2437,31 +2457,40 @@ status_t ExynosCamera3Parameters::m_adjustPictureSize(int *newPictureW, int *new
 
     getMaxPictureSize(newHwPictureW, newHwPictureH);
 
-    if (getCameraId() == CAMERA_ID_BACK) {
-        ret = getCropRectAlign(*newHwPictureW, *newHwPictureH,
-                *newPictureW, *newPictureH,
-                &newX, &newY, &newW, &newH,
-                CAMERA_ISP_ALIGN, 2, 0, zoomRatio);
-        if (ret < 0) {
-            CLOGE2("getCropRectAlign(%d, %d, %d, %d) fail", *newHwPictureW, *newHwPictureH, *newPictureW, *newPictureH);
-            return BAD_VALUE;
-        }
-        *newHwPictureW = newW;
-        *newHwPictureH = newH;
+    /*
+     * Compute the HW picture crop rect for BOTH front and back cameras.
+     * Previously only CAMERA_ID_BACK updated newHwPictureW/H here, leaving
+     * the front camera permanently stuck at getMaxPictureSize() (1920x1080)
+     * even when a smaller picture like 1440x1080 (4:3) was requested.
+     * Fix: always run getCropRectAlign so the HW picture size matches the
+     * requested aspect ratio for both cameras.
+     */
+    ret = getCropRectAlign(*newHwPictureW, *newHwPictureH,
+            *newPictureW, *newPictureH,
+            &newX, &newY, &newW, &newH,
+            CAMERA_ISP_ALIGN, 2, 0, zoomRatio);
+    if (ret < 0) {
+        CLOGE2("getCropRectAlign(%d, %d, %d, %d) fail", *newHwPictureW, *newHwPictureH, *newPictureW, *newPictureH);
+        return BAD_VALUE;
+    }
+    *newHwPictureW = newW;
+    *newHwPictureH = newH;
 
 #ifdef FIXED_SENSOR_SIZE
-        /*
-         * sensor crop size:
-         * sensor crop is only used at 16:9 aspect ratio in picture size.
-         */
+    /*
+     * sensor crop size:
+     * sensor crop is only used at 16:9 aspect ratio in picture size.
+     * Only applies to the back camera sensor.
+     */
+    if (getCameraId() == CAMERA_ID_BACK) {
         if (getSamsungCamera() == true) {
             if (((float)*newPictureW / (float)*newPictureH) == ((float)16 / (float)9)) {
                 CLOGD2("Use sensor crop (ratio: %f)", ((float)*newPictureW / (float)*newPictureH));
                 m_setHwSensorSize(newW, newH);
             }
         }
-#endif
     }
+#endif
 
     return NO_ERROR;
 }
@@ -4479,7 +4508,7 @@ unsigned char ExynosCamera3Parameters::getWeatherId(void)
 /* F/W's middle value is 3, and step is -2, -1, 0, 1, 2 */
 void ExynosCamera3Parameters::m_setBrightness(int brightness)
 {
-    setMetaCtlBrightness(&m_metadata, brightness + IS_BRIGHTNESS_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlBrightness(&m_metadata, brightness + 0 + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera3Parameters::getBrightness(void)
@@ -4487,12 +4516,12 @@ int ExynosCamera3Parameters::getBrightness(void)
     int32_t brightness = 0;
 
     getMetaCtlBrightness(&m_metadata, &brightness);
-    return brightness - IS_BRIGHTNESS_DEFAULT - FW_CUSTOM_OFFSET;
+    return brightness - 0 - FW_CUSTOM_OFFSET;
 }
 
 void ExynosCamera3Parameters::m_setSaturation(int saturation)
 {
-    setMetaCtlSaturation(&m_metadata, saturation + IS_SATURATION_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlSaturation(&m_metadata, saturation + SATURATION_DEFAULT + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera3Parameters::getSaturation(void)
@@ -4500,43 +4529,43 @@ int ExynosCamera3Parameters::getSaturation(void)
     int32_t saturation = 0;
 
     getMetaCtlSaturation(&m_metadata, &saturation);
-    return saturation - IS_SATURATION_DEFAULT - FW_CUSTOM_OFFSET;
+    return saturation - SATURATION_DEFAULT - FW_CUSTOM_OFFSET;
 }
 
 void ExynosCamera3Parameters::m_setSharpness(int sharpness)
 {
-    int newSharpness = sharpness + IS_SHARPNESS_DEFAULT;
+    int newSharpness = sharpness + SHARPNESS_DEFAULT;
     enum processing_mode edge_mode = PROCESSING_MODE_OFF;
     enum processing_mode noise_mode = PROCESSING_MODE_OFF;
     int edge_strength = 0;
     int noise_strength = 0;
 
     switch (newSharpness) {
-    case IS_SHARPNESS_MINUS_2:
+    case SHARPNESS_MINUS_2:
         edge_mode = PROCESSING_MODE_OFF;
         noise_mode = PROCESSING_MODE_HIGH_QUALITY;
         edge_strength = 0;
         noise_strength = 10;
         break;
-    case IS_SHARPNESS_MINUS_1:
+    case SHARPNESS_MINUS_1:
         edge_mode = PROCESSING_MODE_OFF;
         noise_mode = PROCESSING_MODE_HIGH_QUALITY;
         edge_strength = 0;
         noise_strength = 5;
         break;
-    case IS_SHARPNESS_DEFAULT:
+    case SHARPNESS_DEFAULT:
         edge_mode = PROCESSING_MODE_OFF;
         noise_mode = PROCESSING_MODE_OFF;
         edge_strength = 0;
         noise_strength = 0;
         break;
-    case IS_SHARPNESS_PLUS_1:
+    case SHARPNESS_PLUS_1:
         edge_mode = PROCESSING_MODE_HIGH_QUALITY;
         noise_mode = PROCESSING_MODE_OFF;
         edge_strength = 5;
         noise_strength = 0;
         break;
-    case IS_SHARPNESS_PLUS_2:
+    case SHARPNESS_PLUS_2:
         edge_mode = PROCESSING_MODE_HIGH_QUALITY;
         noise_mode = PROCESSING_MODE_OFF;
         edge_strength = 10;
@@ -4563,25 +4592,25 @@ int ExynosCamera3Parameters::getSharpness(void)
     getMetaCtlSharpness(&m_metadata, &edge_mode, &edge_sharpness, &noise_mode, &noise_sharpness);
 
     if(noise_sharpness == 10 && edge_sharpness == 0) {
-        sharpness = IS_SHARPNESS_MINUS_2;
+        sharpness = SHARPNESS_MINUS_2;
     } else if(noise_sharpness == 5 && edge_sharpness == 0) {
-        sharpness = IS_SHARPNESS_MINUS_1;
+        sharpness = SHARPNESS_MINUS_1;
     } else if(noise_sharpness == 0 && edge_sharpness == 0) {
-        sharpness = IS_SHARPNESS_DEFAULT;
+        sharpness = SHARPNESS_DEFAULT;
     } else if(noise_sharpness == 0 && edge_sharpness == 5) {
-        sharpness = IS_SHARPNESS_PLUS_1;
+        sharpness = SHARPNESS_PLUS_1;
     } else if(noise_sharpness == 0 && edge_sharpness == 10) {
-        sharpness = IS_SHARPNESS_PLUS_2;
+        sharpness = SHARPNESS_PLUS_2;
     } else {
-        sharpness = IS_SHARPNESS_DEFAULT;
+        sharpness = SHARPNESS_DEFAULT;
     }
 
-    return sharpness - IS_SHARPNESS_DEFAULT;
+    return sharpness - SHARPNESS_DEFAULT;
 }
 
 void ExynosCamera3Parameters::m_setHue(int hue)
 {
-    setMetaCtlHue(&m_metadata, hue + IS_HUE_DEFAULT + FW_CUSTOM_OFFSET);
+    setMetaCtlHue(&m_metadata, hue + 0 + FW_CUSTOM_OFFSET);
 }
 
 int ExynosCamera3Parameters::getHue(void)
@@ -4589,7 +4618,7 @@ int ExynosCamera3Parameters::getHue(void)
     int32_t hue = 0;
 
     getMetaCtlHue(&m_metadata, &hue);
-    return hue - IS_HUE_DEFAULT - FW_CUSTOM_OFFSET;
+    return hue - 0 - FW_CUSTOM_OFFSET;
 }
 
 void ExynosCamera3Parameters::m_setIso(uint32_t iso)
@@ -5063,13 +5092,13 @@ void ExynosCamera3Parameters::setSamsungCamera(bool value)
             int max_zoom_ratio = (int)getMaxZoomRatio();
             tempStr.setTo("");
             if (getZoomRatioList(tempStr, maxZoom, max_zoom_ratio, m_staticInfo->zoomRatioList) == NO_ERROR)
-                m_params.set(CameraParameters::KEY_ZOOM_RATIOS, tempStr.string());
+                m_params.set(CameraParameters::KEY_ZOOM_RATIOS, tempStr.c_str());
             else
                 m_params.set(CameraParameters::KEY_ZOOM_RATIOS, "100");
 
             m_params.set("constant-growth-rate-zoom-supported", "true");
 
-            CLOGV("INFO(%s):zoomRatioList=%s", "setDefaultParameter", tempStr.string());
+            CLOGV("INFO(%s):zoomRatioList=%s", "setDefaultParameter", tempStr.c_str());
         } else {
             m_params.set(CameraParameters::KEY_ZOOM_SUPPORTED, "false");
             m_params.set(CameraParameters::KEY_SMOOTH_ZOOM_SUPPORTED, "false");
@@ -6488,13 +6517,31 @@ status_t ExynosCamera3Parameters::calcPreviewBayerCropSize(ExynosRect *srcRect, 
             cropRegionH = hwSensorH;
         }
 
-        /* 2. Calculate the real crop region with considering the target ratio */
-        ret = getCropRectAlign(cropRegionW, cropRegionH,
-                previewW, previewH,
-                &cropX, &cropY,
-                &cropW, &cropH,
-                CAMERA_BCROP_ALIGN, 2,
-                0, 0.0f);
+        /* 2. Calculate the real crop region with considering the target ratio.
+         * When pure bayer reprocessing is disabled (e.g. front camera) and the
+         * picture has a wider aspect ratio than the preview (e.g. 16:9 picture
+         * with 4:3 preview), use the picture dimensions as the BCROP target so
+         * the ISP captures the full sensor field-of-view required for 16:9.
+         * This prevents the BCROP from being locked to the narrower 4:3 preview
+         * aspect ratio when the user has selected 16:9 photo mode.
+         */
+        {
+            int bcropTargetW = previewW;
+            int bcropTargetH = previewH;
+            if (getUsePureBayerReprocessing() == false
+                    && pictureW > 0 && pictureH > 0
+                    && ((float)pictureW / (float)pictureH >
+                        (float)previewW / (float)previewH)) {
+                bcropTargetW = pictureW;
+                bcropTargetH = pictureH;
+            }
+            ret = getCropRectAlign(cropRegionW, cropRegionH,
+                    bcropTargetW, bcropTargetH,
+                    &cropX, &cropY,
+                    &cropW, &cropH,
+                    CAMERA_BCROP_ALIGN, 2,
+                    0, 0.0f);
+        }
 
         cropX = ALIGN_DOWN((cropRegionX + cropX), 2);
         cropY = ALIGN_DOWN((cropRegionY + cropY), 2);
@@ -7610,6 +7657,23 @@ bool ExynosCamera3Parameters::isReprocessing(void)
 #endif
     }
 
+    if (reprocessing == true) {
+        static int sHasReprocessingNode = -1;
+        static bool sLoggedMissingReprocessingNode = false;
+
+        if (sHasReprocessingNode < 0) {
+            sHasReprocessingNode = isVideoNodeUsable("/dev/video161") ? 1 : 0;
+        }
+
+        if (sHasReprocessingNode == 0) {
+            if (sLoggedMissingReprocessingNode == false) {
+                CLOGW2("Reprocessing node /dev/video161 is not accessible. Disable reprocessing path.");
+                sLoggedMissingReprocessingNode = true;
+            }
+            reprocessing = false;
+        }
+    }
+
     return reprocessing;
 }
 
@@ -7897,7 +7961,29 @@ bool ExynosCamera3Parameters::isReprocessingIspMcscOTF(void)
 bool ExynosCamera3Parameters::isHWFCEnabled(void)
 {
 #if defined(USE_JPEG_HWFC)
-    return USE_JPEG_HWFC;
+    if (USE_JPEG_HWFC == false)
+        return false;
+
+    static int sIsHwfcNodeAvailable = -1;
+    if (sIsHwfcNodeAvailable < 0) {
+        char nodePath[32] = {0};
+
+        snprintf(nodePath, sizeof(nodePath), "/dev/video%d", FIMC_IS_VIDEO_HWFC_JPEG_NUM);
+        const bool jpegNodeAvailable = isVideoNodeUsable(nodePath);
+
+        snprintf(nodePath, sizeof(nodePath), "/dev/video%d", FIMC_IS_VIDEO_HWFC_THUMB_NUM);
+        const bool thumbNodeAvailable = isVideoNodeUsable(nodePath);
+
+        sIsHwfcNodeAvailable = (jpegNodeAvailable && thumbNodeAvailable) ? 1 : 0;
+        if (sIsHwfcNodeAvailable == 0) {
+            ALOGW("HWFC disabled: required nodes are unavailable "
+                  "(jpeg:%d thumb:%d /dev/video%d /dev/video%d)",
+                  jpegNodeAvailable, thumbNodeAvailable,
+                  FIMC_IS_VIDEO_HWFC_JPEG_NUM, FIMC_IS_VIDEO_HWFC_THUMB_NUM);
+        }
+    }
+
+    return (sIsHwfcNodeAvailable == 1);
 #else
     return false;
 #endif
@@ -7915,7 +8001,7 @@ bool ExynosCamera3Parameters::isHWFCOnDemand(void)
 bool ExynosCamera3Parameters::isUseThumbnailHWFC(void)
 {
 #if defined(USE_THUMBNAIL_HWFC)
-    return USE_JPEG_HWFC_ONDEMAND;
+    return USE_THUMBNAIL_HWFC;
 #else
     return false;
 #endif

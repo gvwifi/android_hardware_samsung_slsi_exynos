@@ -196,12 +196,26 @@ protected:
     virtual status_t        m_putBuffer(void);
     virtual status_t        m_getBuffer(void);
 
-    virtual status_t        m_updateMetadataToFrame(void *metadata, int index, ExynosCameraFrame *frame = NULL, enum NODE_TYPE nodeLocation = OUTPUT_NODE);
-    virtual status_t        m_getFrameByIndex(ExynosCameraFrame **frame, int index, enum NODE_TYPE nodeLocation = OUTPUT_NODE);
+    virtual status_t        m_updateMetadataToFrame(void *metadata, int index) {
+        return m_updateMetadataToFrame(metadata, index, NULL, OUTPUT_NODE);
+    }
+    virtual status_t        m_updateMetadataToFrame(void *metadata, int index, ExynosCameraFrame *frame, enum NODE_TYPE nodeLocation = OUTPUT_NODE);
+    
+    virtual status_t        m_getFrameByIndex(ExynosCameraFrame **frame, int index) {
+        return m_getFrameByIndex(frame, index, OUTPUT_NODE);
+    }
+    virtual status_t        m_getFrameByIndex(ExynosCameraFrame **frame, int index, enum NODE_TYPE nodeLocation);
+    
+    virtual status_t        m_completeFrame(ExynosCameraFrame **frame, ExynosCameraBuffer buffer, bool isValid = true) {
+        return ExynosCameraPipe::m_completeFrame(frame, buffer, isValid);
+    }
     virtual status_t        m_completeFrame(ExynosCameraFrame *frame, bool isValid = true);
 
     virtual status_t        m_setInput(ExynosCameraNode *nodes[], int32_t *nodeNums, int32_t *sensorIds);
     virtual status_t        m_setPipeInfo(camera_pipe_info_t *pipeInfos);
+    virtual status_t        m_setNodeInfo(ExynosCameraNode *node, camera_pipe_info_t *pipeInfos, int planeCount, enum YUV_RANGE yuvRange, bool flagBayer = false) {
+        return ExynosCameraPipe::m_setNodeInfo(node, pipeInfos, planeCount, yuvRange, flagBayer);
+    }
     virtual status_t        m_setNodeInfo(ExynosCameraNode *node, camera_pipe_info_t *pipeInfos,
                                           uint32_t planeCount, enum YUV_RANGE yuvRange,
                                           bool flagBayer = false);
@@ -222,6 +236,9 @@ protected:
 
     virtual void            m_configDvfs(void);
     virtual bool            m_flagValidInt(int num);
+    virtual bool            m_checkThreadLoop(void) {
+        return ExynosCameraPipe::m_checkThreadLoop();
+    }
     virtual bool            m_checkThreadLoop(frame_queue_t *frameQ);
 
     virtual status_t        m_preCreate(void);
@@ -242,6 +259,12 @@ protected:
     virtual status_t        m_setJpegInfo(int nodeType, ExynosCameraBuffer *buffer);
 
     status_t                m_checkPolling(ExynosCameraNode *node);
+    void                    m_clearRunningFrameSlotLocked(enum NODE_TYPE nodeLocation, int index);
+    void                    m_clearRunningFrameList(bool clearAllSlots = false);
+    status_t                m_storeRunningFrame(enum NODE_TYPE nodeLocation, int index, ExynosCameraFrame *frame);
+    ExynosCameraFrame      *m_takeRunningFrame(enum NODE_TYPE nodeLocation, int index);
+    ExynosCameraFrame      *m_peekRunningFrame(enum NODE_TYPE nodeLocation, int index);
+    void                    m_purgeRunningFrame(ExynosCameraFrame *frame);
 
 private:
     void                    m_init(camera_device_info_t *deviceInfo);

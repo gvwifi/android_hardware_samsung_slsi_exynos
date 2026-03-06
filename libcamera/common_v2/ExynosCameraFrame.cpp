@@ -1711,6 +1711,12 @@ ExynosCameraFrameEntity::ExynosCameraFrameEntity(
 {
     m_pipeId = pipeId;
 
+    m_srcBuf.index = -2;
+    for (uint32_t i = 0; i < DST_BUFFER_COUNT_MAX; i++) {
+        m_dstBuf[i].index = -2;
+        m_dstBufState[i] = ENTITY_BUFFER_STATE_NOREQ;
+    }
+
     if (m_setEntityType(type) != NO_ERROR)
         ALOGE("ERR(%s[%d]):setEntityType fail, pipeId(%d), type(%d)", __FUNCTION__, __LINE__, pipeId, type);
 
@@ -1736,6 +1742,10 @@ status_t ExynosCameraFrameEntity::m_setEntityType(entity_type_t type)
     status_t ret = NO_ERROR;
 
     m_EntityType = type;
+
+    for (uint32_t i = 0; i < DST_BUFFER_COUNT_MAX; i++) {
+        m_dstBufState[i] = ENTITY_BUFFER_STATE_NOREQ;
+    }
 
     switch (type) {
     case ENTITY_TYPE_INPUT_ONLY:
@@ -1797,9 +1807,27 @@ status_t ExynosCameraFrameEntity::setDstBuf(ExynosCameraBuffer buf, uint32_t nod
         return BAD_VALUE;
     }
 
+    if (m_bufferType != ENTITY_BUFFER_DELIVERY) {
+        /*
+         * MCPipe can access non-default dst indexes. Prime on first use, and
+         * allow idempotent relink during DQ path (READY/COMPLETE).
+         */
+        if (m_dstBufState[nodeIndex] == ENTITY_BUFFER_STATE_NOREQ) {
+            m_dstBufState[nodeIndex] = ENTITY_BUFFER_STATE_REQUESTED;
+        } else if (m_dstBufState[nodeIndex] == ENTITY_BUFFER_STATE_READY
+                   || m_dstBufState[nodeIndex] == ENTITY_BUFFER_STATE_COMPLETE) {
+            if (m_dstBuf[nodeIndex].index == buf.index) {
+                return NO_ERROR;
+            }
+            m_dstBufState[nodeIndex] = ENTITY_BUFFER_STATE_REQUESTED;
+        }
+    }
+
     if (m_bufferType != ENTITY_BUFFER_DELIVERY &&
         m_dstBufState[nodeIndex] != ENTITY_BUFFER_STATE_REQUESTED) {
-        ALOGE("ERR(%s[%d]):Invalid buffer state(%d)", __FUNCTION__, __LINE__, m_dstBufState[nodeIndex]);
+        ALOGE("ERR(%s[%d]):Invalid dst state, pipeId(%u), nodeIndex(%u), entityType(%d), defaultState(%d), nodeState(%d)",
+                __FUNCTION__, __LINE__, m_pipeId, nodeIndex, m_EntityType,
+                m_dstBufState[DST_BUFFER_DEFAULT], m_dstBufState[nodeIndex]);
         return INVALID_OPERATION;
     }
 

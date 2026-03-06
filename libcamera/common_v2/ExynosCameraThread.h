@@ -59,14 +59,9 @@ public:
         return NO_ERROR;
     }
 
-    virtual status_t run(void) {
-
-        ALOGV("DEBUG(%s):Thread(%s) start running", __FUNCTION__, m_name);
-
-        return Thread::run(m_name, m_priority, 0);
-    }
-
-    virtual status_t run(int32_t priority, size_t stack = 0) {
+    virtual status_t run(const char* name, int32_t priority = PRIORITY_DEFAULT, size_t stack = 0) {
+        if (name != NULL)
+            m_name = name;
 
         ALOGV("DEBUG(%s):Thread(%s) start running", __FUNCTION__, m_name);
         if (m_priority != priority)

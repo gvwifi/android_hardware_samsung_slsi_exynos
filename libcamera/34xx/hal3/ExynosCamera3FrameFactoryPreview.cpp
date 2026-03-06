@@ -18,10 +18,29 @@
 /* #define LOG_NDEBUG 0 */
 #define LOG_TAG "ExynosCamera3FrameFactoryPreview"
 #include <cutils/log.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "ExynosCamera3FrameFactoryPreview.h"
 
 namespace android {
+namespace {
+bool isVideoNodeUsable(const char *path)
+{
+    if (access(path, F_OK) != 0) {
+        return false;
+    }
+
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+
+    return (errno == EBUSY || errno == EACCES || errno == EPERM);
+}
+}  // namespace
 
 ExynosCamera3FrameFactoryPreview::~ExynosCamera3FrameFactoryPreview()
 {
@@ -163,21 +182,23 @@ status_t ExynosCamera3FrameFactoryPreview::create(__unused bool active)
         /* EOS */
         ret = m_pipes[INDEX(leaderPipe)]->setControl(V4L2_CID_IS_END_OF_STREAM, 1);
         if (ret < 0) {
-            CLOGE2("PIPE_%d V4L2_CID_IS_END_OF_STREAM fail, ret(%d)", leaderPipe, ret);
-            /* TODO: exception handling */
-            return INVALID_OPERATION;
-        }
+            CLOGW2("PIPE_%d V4L2_CID_IS_END_OF_STREAM fail, ret(%d). Disable VRA and continue.", leaderPipe, ret);
+            m_flagMcscVraOTF = true;
+            m_requestVRA = 0;
+        } else {
+            /* Change leaderPipe to VRA, Create new instance */
+            leaderPipe = PIPE_VRA;
 
-        /* Change leaderPipe to VRA, Create new instance */
-        leaderPipe = PIPE_VRA;
-
-        ret = m_pipes[INDEX(PIPE_VRA)]->create();
-        if (ret < 0) {
-            CLOGE2("VRA create fail, ret(%d)", ret);
-            /* TODO: exception handling */
-            return INVALID_OPERATION;
+            ret = m_pipes[INDEX(PIPE_VRA)]->create();
+            if (ret < 0) {
+                CLOGW2("VRA create fail, ret(%d). Continue without VRA.", ret);
+                m_flagMcscVraOTF = true;
+                m_requestVRA = 0;
+                leaderPipe = PIPE_3AA;
+            } else {
+                CLOGD2("Pipe(%d) created", INDEX(PIPE_VRA));
+            }
         }
-        CLOGD2("Pipe(%d) created", INDEX(PIPE_VRA));
     }
 
     /* GSC_PREVIEW pipe initialize */
@@ -220,9 +241,17 @@ status_t ExynosCamera3FrameFactoryPreview::create(__unused bool active)
     /* EOS */
     ret = m_pipes[INDEX(leaderPipe)]->setControl(V4L2_CID_IS_END_OF_STREAM, 1);
     if (ret < 0) {
-        CLOGE2("PIPE_%d V4L2_CID_IS_END_OF_STREAM fail, ret(%d)", leaderPipe, ret);
-        /* TODO: exception handling */
-        return INVALID_OPERATION;
+        if (leaderPipe == PIPE_VRA) {
+            CLOGW2("PIPE_%d V4L2_CID_IS_END_OF_STREAM fail, ret(%d). Disable VRA and continue.", leaderPipe, ret);
+            m_flagMcscVraOTF = true;
+            m_requestVRA = 0;
+            leaderPipe = PIPE_3AA;
+            ret = m_pipes[INDEX(leaderPipe)]->setControl(V4L2_CID_IS_END_OF_STREAM, 1);
+        }
+
+        if (ret < 0) {
+            CLOGW2("PIPE_%d V4L2_CID_IS_END_OF_STREAM fail, ret(%d). Continue without EOS init.", leaderPipe, ret);
+        }
     }
 
     m_setCreate(true);
@@ -363,8 +392,9 @@ ExynosCameraFrame *ExynosCamera3FrameFactoryPreview::createNewFrame(uint32_t fra
             requestEntityCount++;
 
         }
+        entity_type_t entityType3aa = ENTITY_TYPE_INPUT_ONLY;
         /* set 3AA_ISP pipe to linkageList */
-        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, ENTITY_TYPE_INPUT_ONLY, ENTITY_BUFFER_FIXED);
+        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, entityType3aa, ENTITY_BUFFER_FIXED);
         frame->addSiblingEntity(NULL, newEntity[INDEX(PIPE_3AA)]);
         requestEntityCount++;
 
@@ -400,8 +430,9 @@ ExynosCameraFrame *ExynosCamera3FrameFactoryPreview::createNewFrame(uint32_t fra
         newEntity[INDEX(PIPE_FLITE)] = new ExynosCameraFrameEntity(PIPE_FLITE, ENTITY_TYPE_OUTPUT_ONLY, ENTITY_BUFFER_FIXED);
         frame->addSiblingEntity(NULL, newEntity[INDEX(PIPE_FLITE)]);
 
+        entity_type_t entityType3aa = ENTITY_TYPE_INPUT_OUTPUT;
         /* set 3AA pipe to linkageList */
-        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, ENTITY_TYPE_INPUT_OUTPUT, ENTITY_BUFFER_FIXED);
+        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, entityType3aa, ENTITY_BUFFER_FIXED);
         frame->addChildEntity(newEntity[INDEX(PIPE_FLITE)], newEntity[INDEX(PIPE_3AA)]);
 
         /* set ISP pipe to linkageList */
@@ -646,7 +677,8 @@ status_t ExynosCamera3FrameFactoryPreview::startInitialThreads(void)
 
     CLOGI2("start pre-ordered initial pipe thread");
 
-    if (m_requestFLITE) {
+    /* Non-OTF path always needs FLITE thread to drive 3AA input. */
+    if (m_requestFLITE || m_flagFlite3aaOTF == false) {
         ret = startThread(PIPE_FLITE);
         if (ret < 0)
             return ret;
@@ -668,7 +700,7 @@ status_t ExynosCamera3FrameFactoryPreview::startInitialThreads(void)
             return ret;
     }
 
-    if (m_parameters->isMcscVraOtf() == false) {
+    if (m_flagMcscVraOTF == false) {
         ret = startThread(PIPE_VRA);
         if (ret < 0)
             return ret;
@@ -916,6 +948,23 @@ status_t ExynosCamera3FrameFactoryPreview::m_setupConfig()
     m_supportReprocessing = m_parameters->isReprocessing();
     m_supportSCC = m_parameters->isOwnScc(m_cameraId);
     m_supportMCSC = m_parameters->isOwnMCSC();
+
+    if (m_flagMcscVraOTF == false) {
+        static int sHasVraNode = -1;
+        static bool sLoggedMissingVraNode = false;
+
+        if (sHasVraNode < 0) {
+            sHasVraNode = isVideoNodeUsable("/dev/video180") ? 1 : 0;
+        }
+
+        if (sHasVraNode == 0) {
+            m_flagMcscVraOTF = true;
+            if (sLoggedMissingVraNode == false) {
+                CLOGW2("VRA node /dev/video180 is not accessible. Disable VRA M2M path.");
+                sLoggedMissingVraNode = true;
+            }
+        }
+    }
 
     if (m_parameters->getRecordingHint() == true) {
         m_supportPureBayerReprocessing = (m_cameraId == CAMERA_ID_BACK) ? USE_PURE_BAYER_REPROCESSING_ON_RECORDING : USE_PURE_BAYER_REPROCESSING_FRONT_ON_RECORDING;
@@ -1330,8 +1379,22 @@ status_t ExynosCamera3FrameFactoryPreview::m_initPipes(void)
 
     stride = m_parameters->getHwPreviewStride();
     CLOGV2("stride=%d", stride);
-    tempRect.fullW = hwPreviewW;
-    tempRect.fullH = hwPreviewH;
+    /*
+     * Bug 2 fix: SCP node must be sized to accommodate the LARGEST frame
+     * needed — whichever is bigger among hwPreviewSize and hwPictureSize.
+     * Previously only hwPreviewW/H (1440x1080) was used, truncating the ISP
+     * output when a larger picture (e.g. 1920x1080 16:9) was requested.
+     * Using MAX ensures a single SCP configuration works for both preview
+     * and capture without reconfiguring the ISP pipeline mid-session.
+     */
+    {
+        int scpW = (hwPreviewW > hwPictureW) ? hwPreviewW : hwPictureW;
+        int scpH = (hwPreviewH > hwPictureH) ? hwPreviewH : hwPictureH;
+        CLOGI2("SCP node size: %dx%d (preview=%dx%d, picture=%dx%d)",
+               scpW, scpH, hwPreviewW, hwPreviewH, hwPictureW, hwPictureH);
+        tempRect.fullW = scpW;
+        tempRect.fullH = scpH;
+    }
     tempRect.colorFormat = previewFormat;
 #ifdef USE_BUFFER_WITH_STRIDE
 /* to use stride for preview buffer, set the bytesPerPlane */
@@ -1379,9 +1442,9 @@ status_t ExynosCamera3FrameFactoryPreview::m_initPipes(void)
 
         ret = m_pipes[INDEX(PIPE_VRA)]->setupPipe(pipeInfo, m_sensorIds[INDEX(PIPE_VRA)]);
         if (ret < 0) {
-            CLOGE2("VRA setupPipe fail, ret(%d)", ret);
-            /* TODO: exception handling */
-            return INVALID_OPERATION;
+            CLOGW2("VRA setupPipe fail, ret(%d). Disable VRA and continue.", ret);
+            m_flagMcscVraOTF = true;
+            m_requestVRA = 0;
         }
     }
 
@@ -1411,8 +1474,9 @@ ExynosCameraFrame *ExynosCamera3FrameFactoryPreview::createNewFrame(void)
             requestEntityCount++;
         }
 
+        entity_type_t entityType3aa = ENTITY_TYPE_INPUT_ONLY;
         /* set 3AA_ISP pipe to linkageList */
-        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, ENTITY_TYPE_INPUT_ONLY, ENTITY_BUFFER_FIXED);
+        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, entityType3aa, ENTITY_BUFFER_FIXED);
         frame->addSiblingEntity(NULL, newEntity[INDEX(PIPE_3AA)]);
         requestEntityCount++;
 
@@ -1448,8 +1512,9 @@ ExynosCameraFrame *ExynosCamera3FrameFactoryPreview::createNewFrame(void)
         newEntity[INDEX(PIPE_FLITE)] = new ExynosCameraFrameEntity(PIPE_FLITE, ENTITY_TYPE_OUTPUT_ONLY, ENTITY_BUFFER_FIXED);
         frame->addSiblingEntity(NULL, newEntity[INDEX(PIPE_FLITE)]);
 
+        entity_type_t entityType3aa = ENTITY_TYPE_INPUT_OUTPUT;
         /* set 3AA pipe to linkageList */
-        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, ENTITY_TYPE_INPUT_OUTPUT, ENTITY_BUFFER_FIXED);
+        newEntity[INDEX(PIPE_3AA)] = new ExynosCameraFrameEntity(PIPE_3AA, entityType3aa, ENTITY_BUFFER_FIXED);
         frame->addChildEntity(newEntity[INDEX(PIPE_FLITE)], newEntity[INDEX(PIPE_3AA)]);
 
         /* set ISP pipe to linkageList */

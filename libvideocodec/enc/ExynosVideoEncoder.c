@@ -64,7 +64,7 @@
 
 /* #define LOG_NDEBUG 0 */
 #define LOG_TAG "ExynosVideoEncoder"
-#include <utils/Log.h>
+#include <log/log.h>
 
 #define MAX_CTRL_NUM          107
 #define H264_CTRL_NUM         91  /* +7(svc), +4(skype), +1(roi), +4(qp range) */

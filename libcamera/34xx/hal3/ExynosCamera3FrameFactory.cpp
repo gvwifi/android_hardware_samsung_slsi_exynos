@@ -299,12 +299,21 @@ status_t ExynosCamera3FrameFactory::m_initPipelines(ExynosCameraFrame *frame)
 
 status_t ExynosCamera3FrameFactory::pushFrameToPipe(ExynosCameraFrame **newFrame, uint32_t pipeId)
 {
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL, pipe not initialized", INDEX(pipeId));
+        return INVALID_OPERATION;
+    }
     m_pipes[INDEX(pipeId)]->pushFrame(newFrame);
     return NO_ERROR;
 }
 
 status_t ExynosCamera3FrameFactory::setOutputFrameQToPipe(frame_queue_t *outputQ, uint32_t pipeId)
 {
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL. pipeId(%d)", INDEX(pipeId), pipeId);
+        return INVALID_OPERATION;
+    }
+
     m_pipes[INDEX(pipeId)]->setOutputFrameQ(outputQ);
     return NO_ERROR;
 }
@@ -312,6 +321,12 @@ status_t ExynosCamera3FrameFactory::setOutputFrameQToPipe(frame_queue_t *outputQ
 status_t ExynosCamera3FrameFactory::getOutputFrameQToPipe(frame_queue_t **outputQ, uint32_t pipeId)
 {
     CLOGV2("pipeId=%d", pipeId);
+
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL. pipeId(%d)", INDEX(pipeId), pipeId);
+        return INVALID_OPERATION;
+    }
+
     m_pipes[INDEX(pipeId)]->getOutputFrameQ(outputQ);
 
     return NO_ERROR;
@@ -319,6 +334,11 @@ status_t ExynosCamera3FrameFactory::getOutputFrameQToPipe(frame_queue_t **output
 
 status_t ExynosCamera3FrameFactory::setFrameDoneQToPipe(frame_queue_t *frameDoneQ, uint32_t pipeId)
 {
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL. pipeId(%d)", INDEX(pipeId), pipeId);
+        return INVALID_OPERATION;
+    }
+
     m_pipes[INDEX(pipeId)]->setFrameDoneQ(frameDoneQ);
     return NO_ERROR;
 }
@@ -326,6 +346,12 @@ status_t ExynosCamera3FrameFactory::setFrameDoneQToPipe(frame_queue_t *frameDone
 status_t ExynosCamera3FrameFactory::getFrameDoneQToPipe(frame_queue_t **frameDoneQ, uint32_t pipeId)
 {
     CLOGV2("pipeId=%d", pipeId);
+
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL. pipeId(%d)", INDEX(pipeId), pipeId);
+        return INVALID_OPERATION;
+    }
+
     m_pipes[INDEX(pipeId)]->getFrameDoneQ(frameDoneQ);
 
     return NO_ERROR;
@@ -334,6 +360,11 @@ status_t ExynosCamera3FrameFactory::getFrameDoneQToPipe(frame_queue_t **frameDon
 status_t ExynosCamera3FrameFactory::getInputFrameQToPipe(frame_queue_t **inputFrameQ, uint32_t pipeId)
 {
     CLOGV2("pipeId=%d", pipeId);
+
+    if (m_pipes[INDEX(pipeId)] == NULL) {
+        CLOGE2("m_pipes[%d] is NULL. pipeId(%d)", INDEX(pipeId), pipeId);
+        return INVALID_OPERATION;
+    }
 
     m_pipes[INDEX(pipeId)]->getInputFrameQ(inputFrameQ);
 
@@ -746,7 +777,11 @@ int ExynosCamera3FrameFactory::m_initFlitePipe(void)
 
     ExynosRect tempRect;
     int maxSensorW = 0, maxSensorH = 0, hwSensorW = 0, hwSensorH = 0;
-    int bayerFormat = m_parameters->getBayerFormat(PIPE_FLITE);
+    /*
+     * Keep FLITE output format aligned with 3AA preview input on non-OTF paths.
+     * (HAL3 preview factory programs 3AA with CAMERA_BAYER_FORMAT.)
+     */
+    int bayerFormat = CAMERA_BAYER_FORMAT;
 
 #ifdef DEBUG_RAWDUMP
     if (m_parameters->checkBayerDumpEnable()) {

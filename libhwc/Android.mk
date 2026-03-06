@@ -31,6 +31,8 @@ LOCAL_SHARED_LIBRARIES := liblog libion libcutils libEGL libGLESv1_CM libhardwar
 	libhardware_legacy libutils libsync \
 	libexynosv4l2 libexynosutils libhwcutils libexynosdisplay libhdmi \
 	libmpp
+
+LOCAL_HEADER_LIBRARIES += libhardware_headers gl_headers libhardware_legacy_headers
 #libMcClient
 
 ifeq ($(BOARD_USES_FIMC), true)
@@ -95,7 +97,7 @@ LOCAL_CFLAGS += -DLOG_TAG=\"hwcomposer\"
 LOCAL_CFLAGS += -DHLOG_CODE=0
 
 LOCAL_C_INCLUDES += \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include \
+	$(TOP)/hardware/samsung_slsi/exynos/kernel-headers \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_SOC)/include \
 	$(TOP)/hardware/samsung_slsi/$(TARGET_BOARD_PLATFORM)/include \
 	$(LOCAL_PATH)/../include \
@@ -114,13 +116,11 @@ else
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libdisplay
 endif
 
-LOCAL_ADDITIONAL_DEPENDENCIES := \
-	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr
-
 LOCAL_SRC_FILES := ExynosHWC.cpp
 
 LOCAL_MODULE := hwcomposer.$(TARGET_BOARD_PLATFORM)
 LOCAL_MODULE_TAGS := optional
+LOCAL_VENDOR_MODULE := true
 
 include $(TOP)/hardware/samsung_slsi/exynos/BoardConfigCFlags.mk
 include $(BUILD_SHARED_LIBRARY)

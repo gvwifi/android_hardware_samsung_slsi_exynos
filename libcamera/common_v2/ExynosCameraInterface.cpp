@@ -160,7 +160,7 @@ done:
         fp = fopen(flashFilePath, "w+");
 
         if (fp == NULL) {
-            ALOGE("ERR(%s[%d]):torch file open(%s) fail, ret(%d)",
+            ALOGE("ERR(%s[%d]):torch file open(%s) fail, fp(%p)",
                 __FUNCTION__, __LINE__, flashFilePath, fp);
         } else {
             fwrite("0", sizeof(char), 1, fp);
@@ -183,7 +183,7 @@ static int HAL_camera_device_close(struct hw_device_t* device)
 {
     ExynosCameraAutoTimer autoTimer(__FUNCTION__);
 
-    uint32_t cameraId;
+    uint32_t cameraId = 0;
     enum CAMERA_STATE state;
     char camid[10];
 
@@ -217,12 +217,11 @@ static int HAL_camera_device_close(struct hw_device_t* device)
         cam_state[cameraId] = state;
         cam_stateLock[cameraId].unlock();
         ALOGI("INFO(%s[%d]):camera(%d)", __FUNCTION__, __LINE__, cameraId);
+        /* Update torch status */
+        g_cam_torchEnabled[cameraId] = false;
+        snprintf(camid, sizeof(camid), "%d\n", cameraId);
+        g_callbacks->torch_mode_status_change(g_callbacks, camid, TORCH_MODE_STATUS_AVAILABLE_OFF);
     }
-
-    /* Update torch status */
-    g_cam_torchEnabled[cameraId] = false;
-    snprintf(camid, sizeof(camid), "%d\n", cameraId);
-    g_callbacks->torch_mode_status_change(g_callbacks, camid, TORCH_MODE_STATUS_AVAILABLE_OFF);
 
     ALOGI("INFO(%s[%d]): out", __FUNCTION__, __LINE__);
 #endif /* (defined BOARD_BACK_CAMERA_USES_EXTERNAL_CAMERA) && (defined BOARD_FRONT_CAMERA_USES_EXTERNAL_CAMERA) */
@@ -554,7 +553,7 @@ char *HAL_camera_device_get_parameters(struct camera_device *dev)
     CameraParameters parms = obj(dev)->getParameters();
     str = parms.flatten();
 #endif
-    return strdup(str.string());
+    return strdup(str.c_str());
 }
 
 static void HAL_camera_device_put_parameters(
@@ -650,7 +649,7 @@ static int HAL_getCameraInfo(int cameraId, struct camera_info *info)
         return -EINVAL;
     }
 
-    memcpy(info, &sCameraInfo[cameraId], sizeof(CameraInfo));
+    memcpy(info, &sCameraInfo[cameraId], sizeof(camera_info));
     info->device_version = HARDWARE_DEVICE_API_VERSION(1, 0);
 
     if (g_cam_info[cameraId] == NULL) {
@@ -733,7 +732,7 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
     fp = fopen(flashFilePath, "w+");
 
     if (fp == NULL) {
-        ALOGE("ERR(%s[%d]):torch file open(%s) fail, ret(%d)",
+        ALOGE("ERR(%s[%d]):torch file open(%s) fail, fp(%p)",
             __FUNCTION__, __LINE__, flashFilePath, fp);
         return -ENOSYS;
     }

@@ -57,7 +57,9 @@ FimgApi *FimgV4x::CreateInstance()
 {
     FimgApi *ptrFimg = NULL;
 
-    for(int i = m_curFimgV4xIndex; i < NUMBER_FIMG_LIST; i++) {
+    int i = m_curFimgV4xIndex;
+
+    if (i < NUMBER_FIMG_LIST) {
         if (m_ptrFimgApiList[i] == NULL)
             m_ptrFimgApiList[i] = new FimgV4x;
 
@@ -76,7 +78,6 @@ FimgApi *FimgV4x::CreateInstance()
             m_curFimgV4xIndex = 0;
 
         ptrFimg = m_ptrFimgApiList[i];
-        goto CreateInstance_End;
     }
 
 CreateInstance_End :

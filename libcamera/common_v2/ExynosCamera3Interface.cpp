@@ -23,6 +23,25 @@
 
 namespace android {
 
+static inline int mapPublicToInternalCameraId(int cameraId)
+{
+#ifdef BOARD_FRONT_CAMERA_ONLY_USE
+    return cameraId + CAMERA_ID_FRONT;
+#else
+    return cameraId;
+#endif
+}
+
+static inline int mapInternalToPublicCameraId(int cameraId)
+{
+#ifdef BOARD_FRONT_CAMERA_ONLY_USE
+    if (cameraId == CAMERA_ID_FRONT) {
+        return 0;
+    }
+#endif
+    return cameraId;
+}
+
 static int HAL3_camera_device_open(const struct hw_module_t* module,
                                     const char *id,
                                     struct hw_device_t** device)
@@ -30,6 +49,7 @@ static int HAL3_camera_device_open(const struct hw_module_t* module,
     ExynosCameraAutoTimer autoTimer(__FUNCTION__);
 
     int cameraId = atoi(id);
+    int internalCameraId = mapPublicToInternalCameraId(cameraId);
     enum CAMERA_STATE state;
     FILE *fp = NULL;
     int ret = 0;
@@ -57,49 +77,49 @@ static int HAL3_camera_device_open(const struct hw_module_t* module,
 
     /* Setting status and check current status */
     state = CAMERA_OPENED;
-    if (check_camera_state(state, cameraId) == false) {
-        ALOGE("ERR(%s[%d]):camera(%d) state(%d) is INVALID", __FUNCTION__, __LINE__, cameraId, state);
+    if (check_camera_state(state, internalCameraId) == false) {
+        ALOGE("ERR(%s[%d]):camera(%d) state(%d) is INVALID", __FUNCTION__, __LINE__, internalCameraId, state);
         return -EUSERS;
     }
 
     /* Create camera device */
-    if (g_cam_device3[cameraId]) {
-        ALOGE("ERR(%s[%d]):returning existing camera ID(%d)", __FUNCTION__, __LINE__, cameraId);
-        *device = (hw_device_t *)g_cam_device3[cameraId];
+    if (g_cam_device3[internalCameraId]) {
+        ALOGE("ERR(%s[%d]):returning existing camera ID(%d)", __FUNCTION__, __LINE__, internalCameraId);
+        *device = (hw_device_t *)g_cam_device3[internalCameraId];
         goto done;
     }
 
-    g_cam_device3[cameraId] = (camera3_device_t *)malloc(sizeof(camera3_device_t));
-    if (!g_cam_device3[cameraId])
+    g_cam_device3[internalCameraId] = (camera3_device_t *)malloc(sizeof(camera3_device_t));
+    if (!g_cam_device3[internalCameraId])
         return -ENOMEM;
 
-    g_cam_openLock[cameraId].lock();
-    g_cam_device3[cameraId]->common.tag     = HARDWARE_DEVICE_TAG;
-    g_cam_device3[cameraId]->common.version = CAMERA_DEVICE_API_VERSION_3_3;
-    g_cam_device3[cameraId]->common.module  = const_cast<hw_module_t *>(module);
-    g_cam_device3[cameraId]->common.close   = HAL3_camera_device_close;
-    g_cam_device3[cameraId]->ops            = &camera_device3_ops;
+    g_cam_openLock[internalCameraId].lock();
+    g_cam_device3[internalCameraId]->common.tag     = HARDWARE_DEVICE_TAG;
+    g_cam_device3[internalCameraId]->common.version = CAMERA_DEVICE_API_VERSION_3_3;
+    g_cam_device3[internalCameraId]->common.module  = const_cast<hw_module_t *>(module);
+    g_cam_device3[internalCameraId]->common.close   = HAL3_camera_device_close;
+    g_cam_device3[internalCameraId]->ops            = &camera_device3_ops;
 
-    ALOGV("DEBUG(%s[%d]):open camera(%d)", __FUNCTION__, __LINE__, cameraId);
-    g_cam_device3[cameraId]->priv = new ExynosCamera3(cameraId, &g_cam_info[cameraId]);
-    *device = (hw_device_t *)g_cam_device3[cameraId];
+    ALOGV("DEBUG(%s[%d]):open camera(%d -> internal %d)", __FUNCTION__, __LINE__, cameraId, internalCameraId);
+    g_cam_device3[internalCameraId]->priv = new ExynosCamera3(internalCameraId, &g_cam_info[internalCameraId]);
+    *device = (hw_device_t *)g_cam_device3[internalCameraId];
 
     ALOGI("INFO(%s[%d]):camera(%d) out from new g_cam_device3[%d]->priv()",
-        __FUNCTION__, __LINE__, cameraId, cameraId);
+        __FUNCTION__, __LINE__, cameraId, internalCameraId);
 
-    g_cam_openLock[cameraId].unlock();
+    g_cam_openLock[internalCameraId].unlock();
 
 done:
-    cam_stateLock[cameraId].lock();
-    cam_state[cameraId] = state;
-    cam_stateLock[cameraId].unlock();
+    cam_stateLock[internalCameraId].lock();
+    cam_state[internalCameraId] = state;
+    cam_stateLock[internalCameraId].unlock();
 
-    if (g_cam_info[cameraId]) {
-        metadata = g_cam_info[cameraId];
+    if (g_cam_info[internalCameraId]) {
+        metadata = g_cam_info[internalCameraId];
         flashAvailable = metadata.find(ANDROID_FLASH_INFO_AVAILABLE);
 
         ALOGV("INFO(%s[%d]): cameraId(%d), flashAvailable.count(%d), flashAvailable.data.u8[0](%d)",
-            __FUNCTION__, cameraId, flashAvailable.count, flashAvailable.data.u8[0]);
+            __FUNCTION__, __LINE__, internalCameraId, flashAvailable.count, flashAvailable.data.u8[0]);
 
         if (flashAvailable.count == 1 && flashAvailable.data.u8[0] == 1) {
             hasFlash = true;
@@ -109,8 +129,8 @@ done:
     }
 
     /* Turn off torch and update torch status */
-    if(hasFlash && g_cam_torchEnabled[cameraId]) {
-        if (cameraId == CAMERA_ID_BACK) {
+    if(hasFlash && g_cam_torchEnabled[internalCameraId]) {
+        if (internalCameraId == CAMERA_ID_BACK) {
             snprintf(flashFilePath, sizeof(flashFilePath), TORCH_REAR_FILE_PATH);
         } else {
             snprintf(flashFilePath, sizeof(flashFilePath), TORCH_FRONT_FILE_PATH);
@@ -118,13 +138,13 @@ done:
 
         fp = fopen(flashFilePath, "w+");
         if (fp == NULL) {
-            ALOGE("ERR(%s[%d]):torch file open fail, ret(%d)", __FUNCTION__, __LINE__, fp);
+            ALOGE("ERR(%s[%d]):torch file open fail", __FUNCTION__, __LINE__);
         } else {
             fwrite("0", sizeof(char), 1, fp);
             fflush(fp);
             fclose(fp);
 
-            g_cam_torchEnabled[cameraId] = false;
+            g_cam_torchEnabled[internalCameraId] = false;
         }
     }
 
@@ -139,7 +159,8 @@ static int HAL3_camera_device_close(struct hw_device_t* device)
 {
     ExynosCameraAutoTimer autoTimer(__FUNCTION__);
 
-    uint32_t cameraId;
+    uint32_t cameraId = 0;
+    int publicCameraId = 0;
     int ret = OK;
     enum CAMERA_STATE state;
     char camid[10];
@@ -149,6 +170,7 @@ static int HAL3_camera_device_close(struct hw_device_t* device)
     if (device) {
         camera3_device_t *cam_device = (camera3_device_t *)device;
         cameraId = obj(cam_device)->getCameraId();
+        publicCameraId = mapInternalToPublicCameraId(cameraId);
 
         ALOGV("DEBUG(%s[%d]):close camera(%d)", __FUNCTION__, __LINE__, cameraId);
 
@@ -182,7 +204,7 @@ static int HAL3_camera_device_close(struct hw_device_t* device)
 
     /* Update torch status */
     g_cam_torchEnabled[cameraId] = false;
-    snprintf(camid, sizeof(camid), "%d\n", cameraId);
+    snprintf(camid, sizeof(camid), "%d", publicCameraId);
     g_callbacks->torch_mode_status_change(g_callbacks, camid,
         TORCH_MODE_STATUS_AVAILABLE_OFF);
 
@@ -380,6 +402,7 @@ static int HAL_getCameraInfo(int cameraId, struct camera_info *info)
 {
     /* ExynosCameraAutoTimer autoTimer(__FUNCTION__); */
     status_t ret = NO_ERROR;
+    int internalCameraId = mapPublicToInternalCameraId(cameraId);
 
     ALOGI("INFO(%s[%d]):in =====", __FUNCTION__, __LINE__);
     if (cameraId < 0 || cameraId >= HAL_getNumberOfCameras()) {
@@ -388,24 +411,24 @@ static int HAL_getCameraInfo(int cameraId, struct camera_info *info)
     }
 
     /* set facing and orientation */
-    memcpy(info, &sCameraInfo[cameraId], sizeof(CameraInfo));
+    memcpy(info, &sCameraInfo[cameraId], sizeof(camera_info));
 
     /* set device API version */
     info->device_version = CAMERA_DEVICE_API_VERSION_3_3;
 
     /* set camera_metadata_t if needed */
     if (info->device_version >= HARDWARE_DEVICE_API_VERSION(2, 0)) {
-        if (g_cam_info[cameraId] == NULL) {
+        if (g_cam_info[internalCameraId] == NULL) {
             ALOGV("DEBUG(%s[%d]):Return static information (%d)", __FUNCTION__, __LINE__, cameraId);
-            ret = ExynosCamera3MetadataConverter::constructStaticInfo(cameraId, &g_cam_info[cameraId]);
+            ret = ExynosCamera3MetadataConverter::constructStaticInfo(internalCameraId, &g_cam_info[internalCameraId]);
             if (ret != 0) {
                 ALOGE("ERR(%s[%d]): static information is NULL", __FUNCTION__, __LINE__);
                 return -EINVAL;
             }
-            info->static_camera_characteristics = g_cam_info[cameraId];
+            info->static_camera_characteristics = g_cam_info[internalCameraId];
         } else {
             ALOGV("DEBUG(%s[%d]):Reuse Return static information (%d)", __FUNCTION__, __LINE__, cameraId);
-            info->static_camera_characteristics = g_cam_info[cameraId];
+            info->static_camera_characteristics = g_cam_info[internalCameraId];
         }
     }
 
@@ -441,38 +464,18 @@ static int HAL_open_legacy(const struct hw_module_t* module, const char* id,
                           uint32_t halVersion, struct hw_device_t** device)
 {
     ExynosCameraAutoTimer autoTimer(__FUNCTION__);
-    int ret = 0;
 
     ALOGI("INFO(%s[%d]):in =====", __FUNCTION__, __LINE__);
 
-    if (module == NULL) {
-        ALOGE("ERR(%s[%d]):module is NULL", __FUNCTION__, __LINE__);
-        ret = -EINVAL;
-    }
+    (void)module;
+    (void)id;
+    (void)halVersion;
+    (void)device;
 
-    if (id == NULL) {
-        ALOGE("ERR(%s[%d]):id is NULL", __FUNCTION__, __LINE__);
-        ret = -EINVAL;
-    }
-
-    if (device == NULL) {
-        ALOGE("ERR(%s[%d]):device is NULL", __FUNCTION__, __LINE__);
-        ret = -EINVAL;
-    }
-
-    if (halVersion == 0)
-        ALOGE("ERR(%s[%d]):halVersion is Zero", __FUNCTION__, __LINE__);
-
+    ALOGW("WRN(%s[%d]):HAL1 open_legacy is disabled for this HAL3 module", __FUNCTION__, __LINE__);
     ALOGI("INFO(%s[%d]):out =====", __FUNCTION__, __LINE__);
 
-#ifdef USE_ONE_INTERFACE_FILE
-    if (!ret)
-        return HAL_camera_device_open(module, id, device);
-    else
-        return ret;
-#else
-    return NO_ERROR;
-#endif
+    return -ENOSYS;
 }
 
 static int HAL_set_torch_mode(const char* camera_id, bool enabled)
@@ -480,6 +483,7 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
     ExynosCameraAutoTimer autoTimer(__FUNCTION__);
 
     int cameraId = atoi(camera_id);
+    int internalCameraId = mapPublicToInternalCameraId(cameraId);
     FILE *fp = NULL;
     CameraMetadata metadata;
     camera_metadata_entry flashAvailable;
@@ -494,7 +498,7 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
 
     /* Check the android.flash.info.available */
     /* If this camera device does not support flash, It have to return -ENOSYS */
-    metadata = g_cam_info[cameraId];
+    metadata = g_cam_info[internalCameraId];
     flashAvailable = metadata.find(ANDROID_FLASH_INFO_AVAILABLE);
 
     if (flashAvailable.count == 1 && flashAvailable.data.u8[0] == 1) {
@@ -504,17 +508,17 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
         return -ENOSYS;
     }
 
-    ALOGI("INFO(%s[%d]): Current Camera State (state = %d)", __FUNCTION__, __LINE__, cam_state[cameraId]);
+    ALOGI("INFO(%s[%d]): Current Camera State (state = %d)", __FUNCTION__, __LINE__, cam_state[internalCameraId]);
 
     /* Add the check the camera state that camera in use or not */
-    if (cam_state[cameraId] > CAMERA_CLOSED) {
-        ALOGE("ERR(%s[%d]): Camera Device is busy (state = %d)", __FUNCTION__, __LINE__, cam_state[cameraId]);
+    if (cam_state[internalCameraId] > CAMERA_CLOSED) {
+        ALOGE("ERR(%s[%d]): Camera Device is busy (state = %d)", __FUNCTION__, __LINE__, cam_state[internalCameraId]);
         g_callbacks->torch_mode_status_change(g_callbacks, camera_id, TORCH_MODE_STATUS_AVAILABLE_OFF);
         return -EBUSY;
     }
 
     /* Add the sysfs file read (sys/class/camera/flash/torch_flash) then set 0 or 1 */
-    if (cameraId == CAMERA_ID_BACK) {
+    if (internalCameraId == CAMERA_ID_BACK) {
         snprintf(flashFilePath, sizeof(flashFilePath), TORCH_REAR_FILE_PATH);
     } else {
         snprintf(flashFilePath, sizeof(flashFilePath), TORCH_FRONT_FILE_PATH);
@@ -523,7 +527,7 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
     fp = fopen(flashFilePath, "w+");
     if (fp == NULL) {
         ALOGE("ERR(%s[%d]):torch file open(%s) fail, ret(%d)",
-            __FUNCTION__, __LINE__, flashFilePath, fp);
+            __FUNCTION__, __LINE__, flashFilePath, errno);
         return -ENOSYS;
     }
 
@@ -541,11 +545,11 @@ static int HAL_set_torch_mode(const char* camera_id, bool enabled)
     }
 
     if (enabled) {
-        g_cam_torchEnabled[cameraId] = true;
+        g_cam_torchEnabled[internalCameraId] = true;
         g_callbacks->torch_mode_status_change(g_callbacks,
             camera_id, TORCH_MODE_STATUS_AVAILABLE_ON);
     } else {
-        g_cam_torchEnabled[cameraId] = false;
+        g_cam_torchEnabled[internalCameraId] = false;
         g_callbacks->torch_mode_status_change(g_callbacks,
             camera_id, TORCH_MODE_STATUS_AVAILABLE_OFF);
     }
@@ -566,7 +570,7 @@ void *init_func(__unused void *data)
 
     fp = fopen(INIT_MODULE_PATH, "r");
     if (fp == NULL) {
-        ALOGI("INFO(%s[%d]):module init file open fail, ret(%d)", __FUNCTION__, __LINE__, fp);
+        ALOGI("INFO(%s[%d]):module init file open fail", __FUNCTION__, __LINE__);
         return NULL;
     }
 
@@ -612,7 +616,7 @@ static int HAL_camera_device_open(
 
     CameraMetadata metadata;
     camera_metadata_entry flashAvailable;
-    bool hasFlash;
+    bool hasFlash = false;
     char flashFilePath[100] = {'\0',};
 
 #ifdef BOARD_BACK_CAMERA_USES_EXTERNAL_CAMERA
@@ -714,7 +718,7 @@ done:
 
         fp = fopen(flashFilePath, "w+");
         if (fp == NULL) {
-            ALOGE("ERR(%s[%d]):torch file open fail, ret(%d)", __FUNCTION__, __LINE__, fp);
+            ALOGE("ERR(%s[%d]):torch file open fail", __FUNCTION__, __LINE__);
         } else {
             fwrite("0", sizeof(char), 1, fp);
             fflush(fp);
@@ -1103,7 +1107,7 @@ char *HAL_camera_device_get_parameters(struct camera_device *dev)
     CameraParameters parms = obj(dev)->getParameters();
     str = parms.flatten();
 #endif
-    return strdup(str.string());
+    return strdup(str.c_str());
 }
 
 static void HAL_camera_device_put_parameters(

@@ -274,6 +274,7 @@ status_t ExynosCamera::m_doFdCallbackFunc(ExynosCameraFrame *frame)
                         = detectedMouth[i].y1
                         = detectedMouth[i].x2
                         = detectedMouth[i].y2 = -1;
+                    [[fallthrough]];
                 case FACEDETECT_MODE_SIMPLE:
                     if (m_parameters->isMcscVraOtf() == false) {
                         int vraWidth = 0, vraHeight = 0;
@@ -610,7 +611,7 @@ status_t ExynosCamera::m_startRecordingInternal(void)
            m_clearList(m_recordingQ);
         }
 
-        m_recordingThread->run();
+        m_recordingThread->run("ExynosThread");
     }
 
 func_exit:
@@ -2217,7 +2218,7 @@ status_t ExynosCamera::startPreview()
             goto err;
         }
 
-        m_visionThread->run(PRIORITY_DEFAULT);
+        m_visionThread->run("ExynosThread", PRIORITY_DEFAULT);
         return NO_ERROR;
     } else {
         m_parameters->setSeriesShotMode(SERIES_SHOT_MODE_NONE);
@@ -2241,7 +2242,7 @@ status_t ExynosCamera::startPreview()
         }
 
         CLOGI("INFO(%s[%d]):setBuffersThread is run", __FUNCTION__, __LINE__);
-        m_setBuffersThread->run(PRIORITY_DEFAULT);
+        m_setBuffersThread->run("ExynosThread", PRIORITY_DEFAULT);
 
         if (m_captureSelector == NULL) {
             ExynosCameraBufferManager *bufMgr = NULL;
@@ -2365,7 +2366,7 @@ status_t ExynosCamera::startPreview()
             if (!m_parameters->getDualRecordingHint() && !m_parameters->getUHDRecordingMode())
 #endif
             {
-            m_startPictureInternalThread->run(PRIORITY_DEFAULT);
+            m_startPictureInternalThread->run("ExynosThread", PRIORITY_DEFAULT);
             }
 #endif
         } else {
@@ -2376,32 +2377,32 @@ status_t ExynosCamera::startPreview()
              * Make remained frameFactory here.
              * in case of SCC capture, make here.
              */
-            m_framefactoryThread->run();
+            m_framefactoryThread->run("ExynosThread");
         }
 
 #if defined(USE_UHD_RECORDING) && !defined(USE_SNAPSHOT_ON_UHD_RECORDING)
         if (!m_parameters->getDualRecordingHint() && !m_parameters->getUHDRecordingMode())
 #endif
         {
-            m_startPictureBufferThread->run(PRIORITY_DEFAULT);
+            m_startPictureBufferThread->run("ExynosThread", PRIORITY_DEFAULT);
         }
 
         if (m_previewWindow != NULL)
             m_previewWindow->set_timestamp(m_previewWindow, systemTime(SYSTEM_TIME_MONOTONIC));
 
 #if defined(RAWDUMP_CAPTURE) || defined(DEBUG_RAWDUMP)
-        m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
+        m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
 #endif
         /* setup frame thread */
         if (m_parameters->getDualMode() == true && getCameraId() == CAMERA_ID_FRONT) {
             CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
-            m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
+            m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
         } else {
             switch (m_parameters->getReprocessingBayerMode()) {
             case REPROCESSING_BAYER_MODE_PURE_ALWAYS_ON:
                 m_mainSetupQ[INDEX(PIPE_FLITE)]->setup(NULL);
                 CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
-                m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
+                m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
                 break;
             case REPROCESSING_BAYER_MODE_PURE_DYNAMIC:
                 CLOGD("DEBUG(%s[%d]):setupThread with List pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
@@ -2412,18 +2413,18 @@ status_t ExynosCamera::startPreview()
                 break;
             }
             CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_3AA);
-            m_mainSetupQThread[INDEX(PIPE_3AA)]->run(PRIORITY_URGENT_DISPLAY);
+            m_mainSetupQThread[INDEX(PIPE_3AA)]->run("mainSetupQThread3aa", PRIORITY_URGENT_DISPLAY);
         }
 
         if (m_facedetectThread->isRunning() == false)
-            m_facedetectThread->run();
+            m_facedetectThread->run("ExynosThread");
 
-        m_previewThread->run(PRIORITY_DISPLAY);
-        m_mainThread->run(PRIORITY_DEFAULT);
+        m_previewThread->run("ExynosThread", PRIORITY_DISPLAY);
+        m_mainThread->run("ExynosThread", PRIORITY_DEFAULT);
         if(m_parameters->getCameraId() == CAMERA_ID_BACK)
-            m_autoFocusContinousThread->run(PRIORITY_DEFAULT);
+            m_autoFocusContinousThread->run("ExynosThread", PRIORITY_DEFAULT);
 
-        m_monitorThread->run(PRIORITY_DEFAULT);
+        m_monitorThread->run("ExynosThread", PRIORITY_DEFAULT);
 
         if ((m_parameters->getHighResolutionCallbackMode() == true) &&
             (m_highResolutionCallbackRunning == false)) {
@@ -2439,10 +2440,10 @@ status_t ExynosCamera::startPreview()
                     m_reprocessingFrameFactory->setRequest(PIPE_HWFC_THUMB_DST_REPROCESSING, false);
                 }
 
-                m_startPictureInternalThread->run(PRIORITY_DEFAULT);
+                m_startPictureInternalThread->run("ExynosThread", PRIORITY_DEFAULT);
                 m_startPictureInternalThread->join();
             }
-            m_prePictureThread->run(PRIORITY_DEFAULT);
+            m_prePictureThread->run("ExynosThread", PRIORITY_DEFAULT);
         }
 
         /* FD-AE is always on */
@@ -3574,7 +3575,7 @@ status_t ExynosCamera::m_restartPreviewInternal(void)
     }
 
     CLOGI("INFO(%s[%d]):setBuffersThread is run", __FUNCTION__, __LINE__);
-    m_setBuffersThread->run(PRIORITY_DEFAULT);
+    m_setBuffersThread->run("ExynosThread", PRIORITY_DEFAULT);
     m_setBuffersThread->join();
 
     if (m_isSuccessedBufferAllocation == false) {
@@ -3589,7 +3590,7 @@ status_t ExynosCamera::m_restartPreviewInternal(void)
 
     if (m_parameters->isReprocessing() == true) {
 #ifdef START_PICTURE_THREAD
-        m_startPictureInternalThread->run(PRIORITY_DEFAULT);
+        m_startPictureInternalThread->run("ExynosThread", PRIORITY_DEFAULT);
 #endif
     } else {
         m_pictureFrameFactory = m_previewFrameFactory;
@@ -3599,7 +3600,7 @@ status_t ExynosCamera::m_restartPreviewInternal(void)
          * Make remained frameFactory here.
          * in case of SCC capture, make here.
          */
-        m_framefactoryThread->run();
+        m_framefactoryThread->run("ExynosThread");
     }
 
     ret = m_startPreviewInternal();
@@ -3609,19 +3610,19 @@ status_t ExynosCamera::m_restartPreviewInternal(void)
     }
 
 #if defined(RAWDUMP_CAPTURE) || defined(DEBUG_RAWDUMP)
-    m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
-    m_mainSetupQThread[INDEX(PIPE_3AA)]->run(PRIORITY_URGENT_DISPLAY);
+    m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
+    m_mainSetupQThread[INDEX(PIPE_3AA)]->run("mainSetupQThread3aa", PRIORITY_URGENT_DISPLAY);
 #else
     /* setup frame thread */
     if (m_parameters->getDualMode() == true && getCameraId() == CAMERA_ID_FRONT) {
         CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
-        m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
+        m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
     } else {
         switch (m_parameters->getReprocessingBayerMode()) {
         case REPROCESSING_BAYER_MODE_PURE_ALWAYS_ON:
             m_mainSetupQ[INDEX(PIPE_FLITE)]->setup(NULL);
             CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
-            m_mainSetupQThread[INDEX(PIPE_FLITE)]->run(PRIORITY_URGENT_DISPLAY);
+            m_mainSetupQThread[INDEX(PIPE_FLITE)]->run("mainSetupQThreadFlite", PRIORITY_URGENT_DISPLAY);
             break;
         case REPROCESSING_BAYER_MODE_PURE_DYNAMIC:
             CLOGD("DEBUG(%s[%d]):setupThread with List pipeId(%d)", __FUNCTION__, __LINE__, PIPE_FLITE);
@@ -3632,22 +3633,22 @@ status_t ExynosCamera::m_restartPreviewInternal(void)
             break;
         }
         CLOGD("DEBUG(%s[%d]):setupThread Thread start pipeId(%d)", __FUNCTION__, __LINE__, PIPE_3AA);
-        m_mainSetupQThread[INDEX(PIPE_3AA)]->run(PRIORITY_URGENT_DISPLAY);
+        m_mainSetupQThread[INDEX(PIPE_3AA)]->run("mainSetupQThread3aa", PRIORITY_URGENT_DISPLAY);
     }
 #endif
 
     if (m_facedetectThread->isRunning() == false)
-        m_facedetectThread->run();
+        m_facedetectThread->run("ExynosThread");
 
     if (m_monitorThread->isRunning() == false)
-        m_monitorThread->run(PRIORITY_DEFAULT);
+        m_monitorThread->run("ExynosThread", PRIORITY_DEFAULT);
 
     if (m_parameters->isMcscVraOtf() == false)
         m_previewFrameFactory->startThread(PIPE_VRA);
 
-    m_previewThread->run(PRIORITY_DISPLAY);
+    m_previewThread->run("ExynosThread", PRIORITY_DISPLAY);
 
-    m_mainThread->run(PRIORITY_DEFAULT);
+    m_mainThread->run("ExynosThread", PRIORITY_DEFAULT);
     m_startPictureInternalThread->join();
 
     return err;
@@ -3933,6 +3934,7 @@ status_t ExynosCamera::m_handlePreviewFrame(ExynosCameraFrame *frame)
         if (m_parameters->getTpuEnabledMode() == true) {
             break;
         }
+        [[fallthrough]];
     case PIPE_3AA:
     case PIPE_DIS:
        /* The following switch allows both  PIPE_3AA and PIPE_ISP to
@@ -4093,6 +4095,7 @@ status_t ExynosCamera::m_handlePreviewFrame(ExynosCameraFrame *frame)
             /* Break out of the outer switch and reach entity_state_complete: */
             break;
         }
+        [[fallthrough]];
 
     case PIPE_SCP:
         if (entity->getDstBufState() == ENTITY_BUFFER_STATE_ERROR) {
@@ -5617,7 +5620,7 @@ status_t ExynosCamera::takePicture()
 
                 /* execute autoFocus for preFlash */
                 m_autoFocusThread->requestExitAndWait();
-                m_autoFocusThread->run(PRIORITY_DEFAULT);
+                m_autoFocusThread->run("ExynosThread", PRIORITY_DEFAULT);
             }
         }
 #endif /* RAWDUMP_CAPTURE */
@@ -5629,7 +5632,7 @@ status_t ExynosCamera::takePicture()
 
         m_reprocessingCounter.setCount(seriesShotCount);
         if (m_prePictureThread->isRunning() == false) {
-            if (m_prePictureThread->run(PRIORITY_DEFAULT) != NO_ERROR) {
+            if (m_prePictureThread->run("ExynosThread", PRIORITY_DEFAULT) != NO_ERROR) {
                 CLOGE("ERR(%s[%d]):couldn't run pre-picture thread", __FUNCTION__, __LINE__);
                 return INVALID_OPERATION;
             }
@@ -5638,7 +5641,7 @@ status_t ExynosCamera::takePicture()
         m_jpegCounter.setCount(seriesShotCount);
         m_pictureCounter.setCount(seriesShotCount);
         if (m_pictureThread->isRunning() == false)
-            ret = m_pictureThread->run();
+            ret = m_pictureThread->run("ExynosThread");
         if (ret < 0) {
             CLOGE("ERR(%s[%d]):couldn't run picture thread, ret(%d)", __FUNCTION__, __LINE__, ret);
             return INVALID_OPERATION;
@@ -5650,7 +5653,7 @@ status_t ExynosCamera::takePicture()
                 currentSeriesShotMode == SERIES_SHOT_MODE_SIS ||
                 m_parameters->getShotMode() == SHOT_MODE_FRONT_PANORAMA)) {
             m_jpegCallbackThread->join();
-            ret = m_jpegCallbackThread->run();
+            ret = m_jpegCallbackThread->run("ExynosThread");
             if (ret < 0) {
                 CLOGE("ERR(%s[%d]):couldn't run jpeg callback thread, ret(%d)", __FUNCTION__, __LINE__, ret);
                 return INVALID_OPERATION;
@@ -5664,7 +5667,7 @@ status_t ExynosCamera::takePicture()
                 m_parameters->getShotMode() == SHOT_MODE_FRONT_PANORAMA)) {
             /* series shot : push buffer to callback thread. */
             m_jpegCallbackThread->join();
-            ret = m_jpegCallbackThread->run();
+            ret = m_jpegCallbackThread->run("ExynosThread");
             if (ret < 0) {
                 CLOGE("ERR(%s[%d]):couldn't run jpeg callback thread, ret(%d)", __FUNCTION__, __LINE__, ret);
                 return INVALID_OPERATION;
@@ -5757,7 +5760,7 @@ bool ExynosCamera::m_reprocessingPrePictureInternal(void)
     if (m_isZSLCaptureOn == true) {
         CLOGD("INFO(%s[%d]):fast shutter callback!!", __FUNCTION__, __LINE__);
         m_shutterCallbackThread->join();
-        m_shutterCallbackThread->run();
+        m_shutterCallbackThread->run("ExynosThread");
     }
 
     /* Get Bayer buffer for reprocessing */
@@ -5785,7 +5788,7 @@ bool ExynosCamera::m_reprocessingPrePictureInternal(void)
 
     if (m_isZSLCaptureOn == false) {
         m_shutterCallbackThread->join();
-        m_shutterCallbackThread->run();
+        m_shutterCallbackThread->run("ExynosThread");
     }
 
     m_isZSLCaptureOn = false;
@@ -7388,7 +7391,7 @@ retry:
                 }
 
                 m_burst[threadNum] = true;
-                ret = m_jpegSaveThread[threadNum]->run();
+                ret = m_jpegSaveThread[threadNum]->run("jpegSaveThread");
                 if (ret < 0) {
                     CLOGE("ERR(%s[%d]): m_jpegSaveThread%d run fail, ret(%d)", __FUNCTION__, __LINE__, threadNum, ret);
                     m_burst[threadNum] = false;

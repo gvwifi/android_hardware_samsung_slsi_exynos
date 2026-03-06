@@ -717,6 +717,7 @@ void ExynosCameraActivityControl::activityBeforeExecFunc(int pipeId, void *args)
         }
         m_specialCaptureMgr->execFunction(ExynosCameraActivityBase::CALLBACK_TYPE_3A_BEFORE, args);
         /* Added it for FD-AF. 2015/05/04*/
+        [[fallthrough]];
     case PIPE_VRA:
         m_uctlMgr->execFunction(ExynosCameraActivityBase::CALLBACK_TYPE_3A_BEFORE, args);
         break;

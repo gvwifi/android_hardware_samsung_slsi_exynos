@@ -18,15 +18,18 @@
 #ifndef EXYNOS_CAMERA_PARAMETERS_H
 #define EXYNOS_CAMERA_PARAMETERS_H
 
+#include <stdint.h>
+#include <sys/types.h>
+
 #include <utils/threads.h>
 #include <utils/RefBase.h>
 #include <utils/String8.h>
 #include <cutils/properties.h>
 #include <camera/CameraParameters.h>
 
-#include <videodev2.h>
-#include <videodev2_exynos_media.h>
-#include <videodev2_exynos_camera.h>
+#include <linux/videodev2.h>
+#include <linux/videodev2_exynos_media.h>
+#include <linux/videodev2_exynos_camera.h>
 
 #include "ExynosCameraConfig.h"
 
