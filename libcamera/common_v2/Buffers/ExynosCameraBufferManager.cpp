@@ -2807,8 +2807,8 @@ ExynosCameraFence::~ExynosCameraFence()
     static uint64_t closeCnt = 0;
     if(m_acquireFence >= FORCE_CLOSE_ACQUIRE_FD_THRESHOLD) {
         if(closeCnt++ % 1000 == 0) {
-            ALOGW("ERR(%s[%d]):Attempt to close acquireFence[%d], %d th close.",
-                    __FUNCTION__, __LINE__, m_acquireFence, closeCnt);
+            ALOGW("ERR(%s[%d]):Attempt to close acquireFence[%d], %llu th close.",
+                    __FUNCTION__, __LINE__, m_acquireFence, (unsigned long long)closeCnt);
         }
         ::close(m_acquireFence);
     }
