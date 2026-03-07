@@ -239,7 +239,7 @@ status_t ExynosCameraPipeVRA::m_runScaler(void)
     /* Get size from metadata */
     streamMeta = (struct camera2_stream*)srcBuf.addr[srcBuf.planeCount-1];
     if (streamMeta == NULL) {
-        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(0x%x)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
+        CLOGE("ERR(%s[%d]):srcBuf.addr is NULL, srcBuf.addr(%p)",__FUNCTION__, __LINE__, srcBuf.addr[srcBuf.planeCount-1]);
         goto FUNC_EXIT;
     }
 
