@@ -279,8 +279,8 @@ ExynosCameraFrame* ExynosCameraFrameSelector::m_selectFlashFrame(int pipeID, boo
 
         ret = m_getBufferFromFrame(selectedFrame, pipeID, isSrc, &selectedBuffer, dstPos);
         if (ret != NO_ERROR) {
-            ALOGE("ERR(%s[%d]):m_getBufferFromFrame fail pipeID(%d) BufferType(%s) bufferPtr(%p)",
-                    __FUNCTION__, __LINE__, pipeID, (isSrc)?"Src":"Dst", selectedBuffer);
+            ALOGE("ERR(%s[%d]):m_getBufferFromFrame fail pipeID(%d) BufferType(%s) bufferIndex(%d)",
+                    __FUNCTION__, __LINE__, pipeID, (isSrc)?"Src":"Dst", selectedBuffer.index);
         }
 
         if (m_isFrameMetaTypeShotExt() == true) {
