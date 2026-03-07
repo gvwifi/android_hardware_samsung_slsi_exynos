@@ -677,7 +677,7 @@ status_t ExynosCameraNodeJpegHAL::getBuffer(ExynosCameraBuffer *buf, int *dqInde
                     __FUNCTION__, __LINE__, m_dstBuffer.index);
             jpegSize = m_jpegEncoder->WaitForCompression();
             if (jpegSize < 0) {
-                CLOGE("ERR(%s[%d]):Failed to JPEG Encoding. bufferIndex %d jpegSize %ld",
+                CLOGE("ERR(%s[%d]):Failed to JPEG Encoding. bufferIndex %d jpegSize %zd",
                         __FUNCTION__, __LINE__, m_dstBuffer.index, jpegSize);
                 ret = INVALID_OPERATION;
             }
