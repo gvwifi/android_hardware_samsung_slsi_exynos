@@ -242,7 +242,7 @@ status_t ExynosCamera3Parameters::m_setIntelligentMode(int intelligentMode)
         if (m_staticInfo->visionModeSupport == true) {
             visionMode = true;
         } else {
-            CLOGE2("tried to set vision mode(not supported)", "setParameters");
+            CLOGE2("%s: tried to set vision mode(not supported)", "setParameters");
             ret = BAD_VALUE;
         }
     } else if (getVisionMode()) {
